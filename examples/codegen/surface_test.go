@@ -108,9 +108,23 @@ func TestGeneratedSurfaceProducesEditorTypes(t *testing.T) {
 
 	// A Go doc comment reaches the designer's editor as hover text.
 	assert.Contains(t, rendered, "SelfHP is the acting entity's current health points.")
-	// A pointer return types as nullable, carrying a class built from the struct.
-	assert.Contains(t, rendered, "---@field observe fun(): BT.ObserveResult | nil")
-	assert.Contains(t, rendered, "---@class BT.ObserveResult")
+	// A pointer return types as nullable, carrying a class named after the
+	// struct it projects.
+	assert.Contains(t, rendered, "---@field observe fun(): BT.Observed | nil")
+	assert.Contains(t, rendered, "---@class BT.Observed")
+	// Every path that carries the same record shares one class, so a leaf can
+	// pass what one call returned to another.
+	assert.Contains(t, rendered, "---@field visible fun(): BT.Observed[]")
+	assert.Contains(t, rendered, "---@field gap_to fun(target: BT.Observed | nil): integer")
+	assert.Equal(t, 1, strings.Count(rendered, "---@class BT.Observed\n"),
+		"the shared record is declared exactly once")
+	// Nesting is typed to its full depth rather than flattening to a table.
+	assert.Contains(t, rendered, "---@field movement BT.Movement Where the entity is and where it is headed.")
+	assert.Contains(t, rendered, "---@field effects BT.Effect[] Every effect currently applied to the entity.")
+	assert.Contains(t, rendered, "---@field modifiers BT.Modifier[] Every stat change the effect contributes.")
+	assert.Contains(t, rendered, "---@field next_step? BT.Step")
+	// A field group member returning a record is typed the same way a query is.
+	assert.Contains(t, rendered, "---@field self BT.SelfSnapshot")
 	// Struct field doc comments became field documentation.
 	assert.Contains(t, rendered, "---@field has_line_of_sight boolean Whether a clear line of sight holds.")
 	// The action is typed from its Go signature.
@@ -425,7 +439,7 @@ end
 		state = blackboard.NodeState(path)
 	}
 	require.NotNil(t, state)
-	assert.Equal(t, "ref,hp,distance,has_line_of_sight", stateString(t, state, "keys"),
+	assert.Equal(t, "ref,hp,distance,has_line_of_sight,movement,effects", stateString(t, state, "keys"),
 		"pairs iterates the record in Go declaration order")
 	assert.Equal(t, int64(2), stateInt(t, state, "len"), "# reports the list length")
 	assert.Equal(t, int64(2), stateInt(t, state, "counted"), "ipairs walks every element")

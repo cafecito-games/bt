@@ -52,6 +52,164 @@ func luaOptionalHandle[T any](value *T, handleType *luascript.HandleType) luascr
 	return handleType.New(value)
 }
 
+// effectField reads one projected field of Effect.
+func effectField(value *Effect, field string) luascript.Value {
+	switch field {
+	case "id":
+		return luascript.String(string(value.ID))
+	case "remaining_ticks":
+		return luascript.Int(int64(value.RemainingTicks))
+	case "modifiers":
+		return modifierListHandleType.New(value.Modifiers)
+	}
+	return luascript.Nil()
+}
+
+// effectFieldNames lists Effect's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var effectFieldNames = []string{"id", "remaining_ticks", "modifiers"}
+
+// effectHandleType projects Effect lazily: a field is read from the Go
+// value only when Lua asks for it.
+var effectHandleType = mustHandleType("bt.Effect", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*Effect)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return effectField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*Effect)
+		next := nextFieldIndex(effectFieldNames, previousKey)
+		if value == nil || next >= len(effectFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := effectFieldNames[next]
+		return luascript.String(name), effectField(value, name), nil
+	},
+})
+
+// effectListHandleType projects a []Effect without building a
+// table per element, so a leaf that reads one record pays for one.
+var effectListHandleType = mustHandleType("bt.Effect[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]Effect)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]Effect)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return effectHandleType.New(&records[index-1]), nil
+	},
+})
+
+// modifierField reads one projected field of Modifier.
+func modifierField(value *Modifier, field string) luascript.Value {
+	switch field {
+	case "stat":
+		return luascript.String(string(value.Stat))
+	case "value":
+		return luascript.Float(value.Value)
+	}
+	return luascript.Nil()
+}
+
+// modifierFieldNames lists Modifier's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var modifierFieldNames = []string{"stat", "value"}
+
+// modifierHandleType projects Modifier lazily: a field is read from the Go
+// value only when Lua asks for it.
+var modifierHandleType = mustHandleType("bt.Modifier", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*Modifier)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return modifierField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*Modifier)
+		next := nextFieldIndex(modifierFieldNames, previousKey)
+		if value == nil || next >= len(modifierFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := modifierFieldNames[next]
+		return luascript.String(name), modifierField(value, name), nil
+	},
+})
+
+// modifierListHandleType projects a []Modifier without building a
+// table per element, so a leaf that reads one record pays for one.
+var modifierListHandleType = mustHandleType("bt.Modifier[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]Modifier)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]Modifier)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return modifierHandleType.New(&records[index-1]), nil
+	},
+})
+
+// movementField reads one projected field of Movement.
+func movementField(value *Movement, field string) luascript.Value {
+	switch field {
+	case "state":
+		return luascript.String(string(value.State))
+	case "next_step":
+		return luaOptionalHandle(value.NextStep, stepHandleType)
+	}
+	return luascript.Nil()
+}
+
+// movementFieldNames lists Movement's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var movementFieldNames = []string{"state", "next_step"}
+
+// movementHandleType projects Movement lazily: a field is read from the Go
+// value only when Lua asks for it.
+var movementHandleType = mustHandleType("bt.Movement", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*Movement)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return movementField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*Movement)
+		next := nextFieldIndex(movementFieldNames, previousKey)
+		if value == nil || next >= len(movementFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := movementFieldNames[next]
+		return luascript.String(name), movementField(value, name), nil
+	},
+})
+
+// movementListHandleType projects a []Movement without building a
+// table per element, so a leaf that reads one record pays for one.
+var movementListHandleType = mustHandleType("bt.Movement[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]Movement)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]Movement)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return movementHandleType.New(&records[index-1]), nil
+	},
+})
+
 // observedField reads one projected field of Observed.
 func observedField(value *Observed, field string) luascript.Value {
 	switch field {
@@ -63,13 +221,17 @@ func observedField(value *Observed, field string) luascript.Value {
 		return luascript.Int(int64(value.Distance))
 	case "has_line_of_sight":
 		return luascript.Bool(value.HasLineOfSight)
+	case "movement":
+		return movementHandleType.New(&value.Movement)
+	case "effects":
+		return effectListHandleType.New(value.Effects)
 	}
 	return luascript.Nil()
 }
 
 // observedFieldNames lists Observed's projected fields in declaration
 // order, so pairs() over it iterates deterministically.
-var observedFieldNames = []string{"ref", "hp", "distance", "has_line_of_sight"}
+var observedFieldNames = []string{"ref", "hp", "distance", "has_line_of_sight", "movement", "effects"}
 
 // observedHandleType projects Observed lazily: a field is read from the Go
 // value only when Lua asks for it.
@@ -108,6 +270,135 @@ var observedListHandleType = mustHandleType("bt.Observed[]", luascript.HandleTyp
 	},
 })
 
+// selfSnapshotField reads one projected field of SelfSnapshot.
+func selfSnapshotField(value *SelfSnapshot, field string) luascript.Value {
+	switch field {
+	case "hp":
+		return luascript.Int(int64(value.HP))
+	case "movement":
+		return movementHandleType.New(&value.Movement)
+	}
+	return luascript.Nil()
+}
+
+// selfSnapshotFieldNames lists SelfSnapshot's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var selfSnapshotFieldNames = []string{"hp", "movement"}
+
+// selfSnapshotHandleType projects SelfSnapshot lazily: a field is read from the Go
+// value only when Lua asks for it.
+var selfSnapshotHandleType = mustHandleType("bt.SelfSnapshot", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*SelfSnapshot)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return selfSnapshotField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*SelfSnapshot)
+		next := nextFieldIndex(selfSnapshotFieldNames, previousKey)
+		if value == nil || next >= len(selfSnapshotFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := selfSnapshotFieldNames[next]
+		return luascript.String(name), selfSnapshotField(value, name), nil
+	},
+})
+
+// selfSnapshotListHandleType projects a []SelfSnapshot without building a
+// table per element, so a leaf that reads one record pays for one.
+var selfSnapshotListHandleType = mustHandleType("bt.SelfSnapshot[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]SelfSnapshot)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]SelfSnapshot)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return selfSnapshotHandleType.New(&records[index-1]), nil
+	},
+})
+
+// stepField reads one projected field of Step.
+func stepField(value *Step, field string) luascript.Value {
+	switch field {
+	case "x":
+		return luascript.Int(int64(value.X))
+	case "y":
+		return luascript.Int(int64(value.Y))
+	}
+	return luascript.Nil()
+}
+
+// stepFieldNames lists Step's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var stepFieldNames = []string{"x", "y"}
+
+// stepHandleType projects Step lazily: a field is read from the Go
+// value only when Lua asks for it.
+var stepHandleType = mustHandleType("bt.Step", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*Step)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return stepField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*Step)
+		next := nextFieldIndex(stepFieldNames, previousKey)
+		if value == nil || next >= len(stepFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := stepFieldNames[next]
+		return luascript.String(name), stepField(value, name), nil
+	},
+})
+
+// stepListHandleType projects a []Step without building a
+// table per element, so a leaf that reads one record pays for one.
+var stepListHandleType = mustHandleType("bt.Step[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]Step)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]Step)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return stepHandleType.New(&records[index-1]), nil
+	},
+})
+
+// effectFields documents Effect for generated API metadata.
+func effectFields() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "id", Type: "string", Nullable: false, Description: "Authored identifier of the effect."},
+		{Name: "remaining_ticks", Type: "int32", Nullable: false, Description: "Ticks until the effect expires; zero when it is permanent."},
+		{Name: "modifiers", Type: "list<table>", Nullable: false, Description: "Every stat change the effect contributes.", Class: "Modifier", Fields: modifierFields()},
+	}
+}
+
+// modifierFields documents Modifier for generated API metadata.
+func modifierFields() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "stat", Type: "stat", Nullable: false, Description: "Which statistic the modifier changes."},
+		{Name: "value", Type: "float64", Nullable: false, Description: "The modifier's magnitude."},
+	}
+}
+
+// movementFields documents Movement for generated API metadata.
+func movementFields() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "state", Type: "string", Nullable: false, Description: "One of idle, moving, or blocked."},
+		{Name: "next_step", Type: "table", Nullable: true, Description: "The tile the entity is gliding into, or nil when it stands at rest.", Class: "Step", Fields: stepFields()},
+	}
+}
+
 // observedFields documents Observed for generated API metadata.
 func observedFields() []bt.LuaFieldDoc {
 	return []bt.LuaFieldDoc{
@@ -115,6 +406,24 @@ func observedFields() []bt.LuaFieldDoc {
 		{Name: "hp", Type: "int32", Nullable: false, Description: "Current health points."},
 		{Name: "distance", Type: "int32", Nullable: false, Description: "Manhattan distance from the acting entity."},
 		{Name: "has_line_of_sight", Type: "bool", Nullable: false, Description: "Whether a clear line of sight holds."},
+		{Name: "movement", Type: "table", Nullable: false, Description: "Where the entity is and where it is headed.", Class: "Movement", Fields: movementFields()},
+		{Name: "effects", Type: "list<table>", Nullable: false, Description: "Every effect currently applied to the entity.", Class: "Effect", Fields: effectFields()},
+	}
+}
+
+// selfSnapshotFields documents SelfSnapshot for generated API metadata.
+func selfSnapshotFields() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "hp", Type: "int32", Nullable: false, Description: "Current health points."},
+		{Name: "movement", Type: "table", Nullable: false, Description: "Where the acting entity stands and where it is headed.", Class: "Movement", Fields: movementFields()},
+	}
+}
+
+// stepFields documents Step for generated API metadata.
+func stepFields() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "x", Type: "int32", Nullable: false, Description: "Destination tile column."},
+		{Name: "y", Type: "int32", Nullable: false, Description: "Destination tile row."},
 	}
 }
 
@@ -167,6 +476,11 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 // RegisterFields wires every Fields member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
 func RegisterFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Fields) {
+	bridge.Field("self", bt.LuaFieldDoc{Name: "self", Type: "table", Nullable: false, Description: "Self is the acting entity's own snapshot, read without a call.", Class: "SelfSnapshot", Fields: selfSnapshotFields()}, selfSnapshotHandleType.New((*SelfSnapshot)(nil)),
+		func(session *bt.LuaSession[B, E]) luascript.Value {
+			result := resolve(session).Self()
+			return selfSnapshotHandleType.New(&result)
+		})
 	bridge.Field("self_hp", bt.LuaFieldDoc{Name: "self_hp", Type: "int32", Nullable: false, Description: "SelfHP is the acting entity's current health points."}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E]) luascript.Value {
 			result := resolve(session).SelfHP()
@@ -199,7 +513,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 	bridge.Query("gap_to", bt.LuaFunctionDoc{
 		Name: "gap_to",
 		Parameters: []bt.LuaFunctionParamDoc{
-			{Name: "target", Type: "table", Nullable: true, Description: "a record taken from ctx.visible() or ctx.observe().", Fields: observedFields()},
+			{Name: "target", Type: "table", Nullable: true, Description: "a record taken from ctx.visible() or ctx.observe().", Class: "Observed", Fields: observedFields()},
 		},
 		Returns:     "int32",
 		Description: "GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around.",
@@ -239,7 +553,8 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		})
 	bridge.Query("last_order_tick", bt.LuaFunctionDoc{
 		Name:        "last_order_tick",
-		Returns:     "int64|nil",
+		Returns:     "int64",
+		Nullable:    true,
 		Description: "LastOrderTick reports the tick an order was last issued on, or nil when the acting entity has never been given one.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
@@ -248,7 +563,9 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		})
 	bridge.Query("observe", bt.LuaFunctionDoc{
 		Name:         "observe",
-		Returns:      "table|nil",
+		Returns:      "table",
+		Nullable:     true,
+		ReturnClass:  "Observed",
 		ReturnFields: observedFields(),
 		Description:  "Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.",
 	}, observedHandleType.New((*Observed)(nil)),
@@ -277,6 +594,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 	bridge.Query("visible", bt.LuaFunctionDoc{
 		Name:         "visible",
 		Returns:      "list<table>",
+		ReturnClass:  "Observed",
 		ReturnFields: observedFields(),
 		Description:  "Visible returns every entity the acting entity can currently see, nearest first. The list is empty when nothing is visible.",
 	}, observedListHandleType.New([]Observed(nil)),

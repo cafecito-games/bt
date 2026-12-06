@@ -40,6 +40,52 @@ type Observed struct {
 	Distance int32
 	// Whether a clear line of sight holds.
 	HasLineOfSight bool
+	// Where the entity is and where it is headed.
+	Movement Movement
+	// Every effect currently applied to the entity.
+	Effects []Effect
+}
+
+// Movement is where an entity stands and the step it has committed to.
+type Movement struct {
+	// One of idle, moving, or blocked.
+	State string
+	// The tile the entity is gliding into, or nil when it stands at rest.
+	NextStep *Step
+}
+
+// Step is a single committed tile transition.
+type Step struct {
+	// Destination tile column.
+	X int32
+	// Destination tile row.
+	Y int32
+}
+
+// Effect is one effect applied to an entity.
+type Effect struct {
+	// Authored identifier of the effect.
+	ID string
+	// Ticks until the effect expires; zero when it is permanent.
+	RemainingTicks int32
+	// Every stat change the effect contributes.
+	Modifiers []Modifier
+}
+
+// Modifier is one stat change contributed by an effect.
+type Modifier struct {
+	// Which statistic the modifier changes.
+	Stat Stat
+	// The modifier's magnitude.
+	Value float64
+}
+
+// SelfSnapshot is the acting entity's own frozen view of itself.
+type SelfSnapshot struct {
+	// Current health points.
+	HP int32
+	// Where the acting entity stands and where it is headed.
+	Movement Movement
 }
 
 // World is the host simulation this surface reads and mutates.
@@ -55,6 +101,8 @@ type World struct {
 	// LastOrderTick is nil until an order is issued.
 	LastOrderTick *int64
 	TickSeen      int64
+	// SelfMovement is where the acting entity stands and is headed.
+	SelfMovement Movement
 }
 
 // Squad is the host blackboard: state every node in one tree shares for the
@@ -102,6 +150,11 @@ type Fields struct {
 
 // SelfHP is the acting entity's current health points.
 func (f *Fields) SelfHP() int32 { return f.world.SelfHP }
+
+// Self is the acting entity's own snapshot, read without a call.
+func (f *Fields) Self() SelfSnapshot {
+	return SelfSnapshot{HP: f.world.SelfHP, Movement: f.world.SelfMovement}
+}
 
 // Queries are charged, read-only host functions on ctx.
 type Queries struct {

@@ -17,6 +17,10 @@ const DefaultLuaDefinitionsNamespace = "BT"
 
 var luaDefinitionsNamespacePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
 
+// luaDefinitionsClassPattern bounds a declared LuaFieldDoc.Class to a plain
+// identifier, so a host-supplied name cannot inject Lua into a class line.
+var luaDefinitionsClassPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
+
 // luaScalarTypeNames maps host API scalar type names onto Lua Language Server
 // type names. Names absent from the table pass through unchanged, so a host may
 // emit "table", "string", or its own alias name directly.
@@ -69,11 +73,15 @@ func RenderLuaDefinitions(spec LuaLeafAPISpec, options LuaDefinitionsOptions) ([
 	}
 
 	renderer := &luaDefinitionsRenderer{
-		namespace: namespace,
-		enums:     make(map[string]bool, len(spec.ParameterEnums)),
+		namespace:      namespace,
+		enums:          make(map[string]bool, len(spec.ParameterEnums)),
+		enumClasses:    make(map[string]string, len(spec.ParameterEnums)),
+		emittedClasses: make(map[string]bool),
+		shared:         make(map[string]string),
 	}
 	for _, enum := range spec.ParameterEnums {
 		renderer.enums[enum.Name] = true
+		renderer.enumClasses[renderer.className(enum.Name)] = enum.Name
 	}
 	if err := renderer.collectMethods(spec); err != nil {
 		return nil, err
@@ -109,7 +117,14 @@ func RenderLuaDefinitions(spec LuaLeafAPISpec, options LuaDefinitionsOptions) ([
 		)
 	}
 
-	renderer.emitRecord("", spec.ContextFields)
+	renderer.emitRecord("", "", spec.ContextFields)
+
+	if len(renderer.conflicts) > 0 {
+		return nil, fmt.Errorf(
+			"bt: lua definitions have conflicting class name(s): %s",
+			strings.Join(renderer.conflicts, ", "),
+		)
+	}
 
 	if unreachable := renderer.unreachableMethodPaths(); len(unreachable) > 0 {
 		return nil, fmt.Errorf(
@@ -137,7 +152,9 @@ type luaDefinitionsMethod struct {
 	name         string
 	parameters   []LuaFunctionParamDoc
 	returns      string
+	returnNil    bool
 	returnFields []LuaFieldDoc
+	returnClass  string
 	description  string
 }
 
@@ -147,12 +164,24 @@ type luaDefinitionsRenderer struct {
 	// enums names every declared parameter enum, so a field or parameter
 	// declared with an enum's name resolves to that enum's generated alias.
 	enums map[string]bool
+	// enumClasses maps each enum's rendered alias name back to the enum, so a
+	// record that would shadow one is refused rather than silently emitted.
+	enumClasses map[string]string
 	// byParent preserves declaration order within each parent path.
 	byParent map[string][]luaDefinitionsMethod
 	// names answers whether a parent path declares a method of a given name.
 	names map[string]map[string]bool
 	// emitted records which parent paths produced a class.
 	emitted map[string]bool
+	// emittedClasses records which class names have already been rendered, so a
+	// record declared under a shared Class renders exactly once.
+	emittedClasses map[string]bool
+	// shared maps a declared Class onto the path that first rendered it, for
+	// diagnostics when a second path would contribute members to it.
+	shared map[string]string
+	// conflicts collects classes a second path tried to extend after the first
+	// had already rendered them.
+	conflicts []string
 }
 
 func (renderer *luaDefinitionsRenderer) collectMethods(spec LuaLeafAPISpec) error {
@@ -181,7 +210,9 @@ func (renderer *luaDefinitionsRenderer) collectMethods(spec LuaLeafAPISpec) erro
 		err := add(luaDefinitionsMethod{
 			parameters:   query.Parameters,
 			returns:      query.Returns,
+			returnNil:    query.Nullable,
 			returnFields: query.ReturnFields,
+			returnClass:  query.ReturnClass,
 			description:  query.Description,
 		}, query.Name)
 		if err != nil {
@@ -192,7 +223,9 @@ func (renderer *luaDefinitionsRenderer) collectMethods(spec LuaLeafAPISpec) erro
 		err := add(luaDefinitionsMethod{
 			parameters:   action.Parameters,
 			returns:      action.Returns,
+			returnNil:    action.Nullable,
 			returnFields: action.ReturnFields,
+			returnClass:  action.ReturnClass,
 			description:  action.Description,
 		}, action.Name)
 		if err != nil {
@@ -227,14 +260,26 @@ func (renderer *luaDefinitionsRenderer) className(path string) string {
 	return builder.String()
 }
 
+// structuredClassName is the class name for a structured value: the declared
+// Class when the host named one, so every path carrying that record shares a
+// single class, and otherwise a name derived from the value's path.
+func (renderer *luaDefinitionsRenderer) structuredClassName(path string, class string) string {
+	if class != "" {
+		// A declared Class is a host type name that is already cased the way
+		// its author wrote it, so it is used verbatim rather than re-cased.
+		return renderer.namespace + "." + class
+	}
+	return renderer.className(path)
+}
+
 // fieldType renders the Lua type of one field, emitting a nested class first
 // when the field carries its own members or methods.
 func (renderer *luaDefinitionsRenderer) fieldType(path string, field LuaFieldDoc, suppressNil bool) string {
 	if len(field.Fields) == 0 && len(renderer.byParent[path]) == 0 {
 		return renderer.typeExpression(field.Type, suppressNil)
 	}
-	renderer.emitRecord(path, field.Fields)
-	name := renderer.className(path)
+	renderer.emitRecord(path, field.Class, field.Fields)
+	name := renderer.structuredClassName(path, field.Class)
 	if field.Type == "list<table>" {
 		name += "[]"
 	}
@@ -262,15 +307,20 @@ func (renderer *luaDefinitionsRenderer) methodType(path string, method luaDefini
 			Type:     parameter.Type,
 			Fields:   parameter.Fields,
 			Nullable: parameter.Nullable,
+			Class:    parameter.Class,
 		}, parameter.Optional)
 		parameters = append(parameters, parameter.Name+optional+": "+parameterType)
 	}
 
-	returns := renderer.typeExpression(method.returns, false)
+	returnType := method.returns
+	if method.returnNil && !strings.Contains(returnType, "nil") {
+		returnType += "|nil"
+	}
+	returns := renderer.typeExpression(returnType, false)
 	if len(method.returnFields) > 0 {
 		resultPath := path + ".result"
-		renderer.emitRecord(resultPath, method.returnFields)
-		returns = strings.Replace(returns, "table", renderer.className(resultPath), 1)
+		renderer.emitRecord(resultPath, method.returnClass, method.returnFields)
+		returns = strings.Replace(returns, "table", renderer.structuredClassName(resultPath, method.returnClass), 1)
 	}
 	return "fun(" + strings.Join(parameters, ", ") + "): " + returns
 }
@@ -283,8 +333,36 @@ type luaDefinitionsAnnotation struct {
 
 // emitRecord appends the class for path. Nested classes are emitted first, so
 // a reader meets every referenced type before the type that references it.
-func (renderer *luaDefinitionsRenderer) emitRecord(path string, fields []LuaFieldDoc) {
+func (renderer *luaDefinitionsRenderer) emitRecord(path string, class string, fields []LuaFieldDoc) {
 	renderer.emitted[path] = true
+	if class != "" && !luaDefinitionsClassPattern.MatchString(class) {
+		renderer.conflicts = append(renderer.conflicts, fmt.Sprintf(
+			"%q (declared at %q) must match %s", class, path, luaDefinitionsClassPattern,
+		))
+		return
+	}
+	name := renderer.structuredClassName(path, class)
+	if renderer.emittedClasses[name] {
+		// Already rendered, because another path declared the same Class.
+		// Methods attach to a path, so a second path carrying its own would be
+		// silently dropped rather than merged.
+		if len(renderer.byParent[path]) > 0 {
+			renderer.conflicts = append(renderer.conflicts, fmt.Sprintf(
+				"%s (declared at %q, already rendered from %q)", name, path, renderer.shared[name],
+			))
+		}
+		return
+	}
+	if enum, shadowed := renderer.enumClasses[name]; shadowed {
+		renderer.conflicts = append(renderer.conflicts, fmt.Sprintf(
+			"%s (record at %q collides with the alias for enum %q)", name, path, enum,
+		))
+		return
+	}
+	renderer.emittedClasses[name] = true
+	if class != "" {
+		renderer.shared[name] = path
+	}
 
 	qualified := func(name string) string {
 		if path == "" {
@@ -317,7 +395,7 @@ func (renderer *luaDefinitionsRenderer) emitRecord(path string, fields []LuaFiel
 		})
 	}
 
-	renderer.lines = append(renderer.lines, "---@class "+renderer.className(path))
+	renderer.lines = append(renderer.lines, "---@class "+name)
 	for _, entry := range annotations {
 		line := "---@field " + entry.name + " " + entry.annotation + " " + collapseWhitespace(entry.description)
 		renderer.lines = append(renderer.lines, strings.TrimRight(line, " "))

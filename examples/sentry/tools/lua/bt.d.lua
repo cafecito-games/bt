@@ -9,9 +9,9 @@
 
 ---@class BT.Blackboard
 ---@field custom BT.BlackboardCustom Tree-shared host-owned typed memory declared by the tree's shared_blackboard_keys.
----@field get fun(key: string): boolean | integer | number | string | nil Reads the staged or committed value of key in tree-shared script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.
----@field set fun(key: string, value: boolean | integer | number | string | nil): boolean Stages a validated write into tree-shared script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.
----@field clear fun(key: string): boolean Stages clearing key in tree-shared script memory; returns false on an undeclared key.
+---@field get fun(key: string): boolean | integer | number | string | nil Reads the staged or committed value of key in tree-shared script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset. This host declares no blackboard fields, so this is a shortcut for ctx.blackboard.custom.
+---@field set fun(key: string, value: boolean | integer | number | string | nil): boolean Stages a validated write into tree-shared script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string. This host declares no blackboard fields, so this is a shortcut for ctx.blackboard.custom.
+---@field clear fun(key: string): boolean Stages clearing key in tree-shared script memory; returns false on an undeclared key. This host declares no blackboard fields, so this is a shortcut for ctx.blackboard.custom.
 
 ---@class BT.State
 ---@field get fun(key: string): boolean | integer | number | string | nil Reads the staged or committed value of key in this node instance's private script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.

@@ -20,8 +20,9 @@ var updateGolden = flag.Bool("update-golden", false, "rewrite testdata golden fi
 // luaDefinitionsFixture exercises every rendering rule: scalar mapping, union
 // deduplication, list<T>, nested records, list<table>, dotted method nesting,
 // a method shadowing a same-named field, optional and nullable parameters, a
-// table parameter with a declared shape, structured return fields, and
-// multi-line descriptions.
+// table parameter with a declared shape, structured return fields, a record
+// shared by several paths under one declared Class, and multi-line
+// descriptions.
 func luaDefinitionsFixture() bt.LuaLeafAPISpec {
 	return bt.LuaLeafAPISpec{
 		APIVersion: 1,
@@ -47,10 +48,17 @@ func luaDefinitionsFixture() bt.LuaLeafAPISpec {
 			{
 				Name:        "candidates",
 				Type:        "list<table>",
+				Class:       "Candidate",
 				Description: "Visible candidates in deterministic order.",
-				Fields: []bt.LuaFieldDoc{
-					{Name: "ref", Type: "string", Description: "Opaque entity reference."},
-				},
+				Fields:      candidateFieldDocs(),
+			},
+			{
+				Name:        "nearest",
+				Type:        "table",
+				Class:       "Candidate",
+				Nullable:    true,
+				Description: "The closest visible candidate, or nil when none is visible.",
+				Fields:      candidateFieldDocs(),
 			},
 			{
 				Name:        "blackboard",
@@ -93,6 +101,13 @@ func luaDefinitionsFixture() bt.LuaLeafAPISpec {
 				},
 				Description: "Observes a visible entity.",
 			},
+			{
+				Name:         "closest",
+				Returns:      "table|nil",
+				ReturnClass:  "Candidate",
+				ReturnFields: candidateFieldDocs(),
+				Description:  "Returns the same record candidates and nearest carry.",
+			},
 		},
 		Actions: []bt.LuaActionDoc{
 			{
@@ -117,6 +132,24 @@ func luaDefinitionsFixture() bt.LuaLeafAPISpec {
 				},
 				Returns:     "bool",
 				Description: "Stages a conditional cast.",
+			},
+		},
+	}
+}
+
+// candidateFieldDocs is one record declared from three places, to prove the
+// three render as one shared class rather than three copies.
+func candidateFieldDocs() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "ref", Type: "string", Description: "Opaque entity reference."},
+		{
+			Name:        "step",
+			Type:        "table",
+			Class:       "Step",
+			Nullable:    true,
+			Description: "The tile this candidate is gliding into.",
+			Fields: []bt.LuaFieldDoc{
+				{Name: "x", Type: "int32", Description: "Destination tile column."},
 			},
 		},
 	}

@@ -32,6 +32,11 @@ type LuaFieldDoc struct {
 	Readonly    bool          `json:"readonly,omitempty"`
 	Description string        `json:"description,omitempty"`
 	Fields      []LuaFieldDoc `json:"fields,omitempty"`
+	// Class optionally names the type this structured value projects. Every
+	// field declaring the same Class renders as one shared class, so a record
+	// reachable from several paths is one type to an editor rather than a
+	// separate copy per path. Left empty, the class is named after the path.
+	Class string `json:"class,omitempty"`
 }
 
 // LuaFunctionParamDoc documents one positional parameter of a Lua host callback.
@@ -44,6 +49,9 @@ type LuaFunctionParamDoc struct {
 	// type the argument's shape instead of accepting any table.
 	Fields      []LuaFieldDoc `json:"fields,omitempty"`
 	Description string        `json:"description,omitempty"`
+	// Class optionally names the type a table-typed parameter projects, with
+	// the same sharing semantics as LuaFieldDoc.Class.
+	Class string `json:"class,omitempty"`
 }
 
 // LuaFunctionDoc documents one charged, bounded host query or memory method.
@@ -53,9 +61,16 @@ type LuaFunctionDoc struct {
 	Name       string                `json:"name"`
 	Parameters []LuaFunctionParamDoc `json:"parameters,omitempty"`
 	Returns    string                `json:"returns"`
+	// Nullable reports that the return value may be nil. It is the canonical
+	// spelling, matching LuaFieldDoc.Nullable; a "nil" member written into
+	// Returns means the same thing and is still accepted.
+	Nullable bool `json:"nullable,omitempty"`
 	// ReturnFields documents the members of a table-typed return value.
 	ReturnFields []LuaFieldDoc `json:"return_fields,omitempty"`
-	Description  string        `json:"description,omitempty"`
+	// ReturnClass optionally names the type a table-typed return value
+	// projects, with the same sharing semantics as LuaFieldDoc.Class.
+	ReturnClass string `json:"return_class,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 // LuaActionDoc documents one charged, bounded mutating action on ctx.
@@ -64,9 +79,16 @@ type LuaActionDoc struct {
 	Channel    string                `json:"channel,omitempty"`
 	Parameters []LuaFunctionParamDoc `json:"parameters,omitempty"`
 	Returns    string                `json:"returns"`
+	// Nullable reports that the return value may be nil. It is the canonical
+	// spelling, matching LuaFieldDoc.Nullable; a "nil" member written into
+	// Returns means the same thing and is still accepted.
+	Nullable bool `json:"nullable,omitempty"`
 	// ReturnFields documents the members of a table-typed return value.
 	ReturnFields []LuaFieldDoc `json:"return_fields,omitempty"`
-	Description  string        `json:"description,omitempty"`
+	// ReturnClass optionally names the type a table-typed return value
+	// projects, with the same sharing semantics as LuaFieldDoc.Class.
+	ReturnClass string `json:"return_class,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 // MemoryValueTypeDoc documents one host-enforced typed memory value kind.

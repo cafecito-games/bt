@@ -909,7 +909,11 @@ func (bridge *LuaBridge[B, E]) memoryValueUnion() string {
 
 // memoryScopeDocs documents the get/set/clear trio the trampoline always
 // installs on a script memory scope such as ctx.state.
-func (bridge *LuaBridge[B, E]) memoryScopeDocs(prefix string, scopeLabel string) []LuaFunctionDoc {
+func (bridge *LuaBridge[B, E]) memoryScopeDocs(prefix string, scopeLabel string, notes ...string) []LuaFunctionDoc {
+	note := ""
+	if len(notes) == 1 {
+		note = " " + notes[0]
+	}
 	valueUnion := bridge.memoryValueUnion()
 	undeclared := "faults under the strict memory policy when the key is undeclared"
 	if bridge.memoryPolicy == MemoryPolicyBoundedDynamic {
@@ -920,7 +924,7 @@ func (bridge *LuaBridge[B, E]) memoryScopeDocs(prefix string, scopeLabel string)
 			Name:        prefix + ".get",
 			Parameters:  []LuaFunctionParamDoc{{Name: "key", Type: "string", Description: "Declared memory key name."}},
 			Returns:     valueUnion,
-			Description: fmt.Sprintf("Reads the staged or committed value of key in %s; %s, and returns nil when the key is unset.", scopeLabel, undeclared),
+			Description: fmt.Sprintf("Reads the staged or committed value of key in %s; %s, and returns nil when the key is unset.%s", scopeLabel, undeclared, note),
 		},
 		{
 			Name: prefix + ".set",
@@ -929,13 +933,13 @@ func (bridge *LuaBridge[B, E]) memoryScopeDocs(prefix string, scopeLabel string)
 				{Name: "value", Type: valueUnion, Description: "Validated value to stage, or nil to clear the key."},
 			},
 			Returns:     "bool",
-			Description: fmt.Sprintf("Stages a validated write into %s, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.", scopeLabel),
+			Description: fmt.Sprintf("Stages a validated write into %s, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.%s", scopeLabel, note),
 		},
 		{
 			Name:        prefix + ".clear",
 			Parameters:  []LuaFunctionParamDoc{{Name: "key", Type: "string", Description: "Declared memory key name."}},
 			Returns:     "bool",
-			Description: fmt.Sprintf("Stages clearing key in %s; returns false on an undeclared key.", scopeLabel),
+			Description: fmt.Sprintf("Stages clearing key in %s; returns false on an undeclared key.%s", scopeLabel, note),
 		},
 	}
 }
@@ -976,7 +980,15 @@ func (bridge *LuaBridge[B, E]) queryDocs() []LuaFunctionDoc {
 			})
 		}
 	} else {
-		docs = append(docs, bridge.memoryScopeDocs("blackboard", "tree-shared script memory")...)
+		// With no bt-tagged host blackboard fields there is nothing else for
+		// ctx.blackboard to carry, so the scope's own methods sit directly on
+		// it as a shortcut for ctx.blackboard.custom. Saying so is what keeps
+		// the two spellings from reading as an accident.
+		docs = append(docs, bridge.memoryScopeDocs(
+			"blackboard",
+			"tree-shared script memory",
+			"This host declares no blackboard fields, so this is a shortcut for ctx.blackboard.custom.",
+		)...)
 	}
 	docs = append(docs, bridge.memoryScopeDocs("blackboard.custom", "tree-shared script memory")...)
 	docs = append(docs, bridge.memoryScopeDocs("state", "this node instance's private script memory")...)

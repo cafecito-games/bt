@@ -203,10 +203,21 @@ func emitRecordDoc(buffer *bytes.Buffer, record Record) {
 	fmt.Fprintf(buffer, "// %sFields documents %s for generated API metadata.\n", lowerFirst(record.GoName), record.GoName)
 	fmt.Fprintf(buffer, "func %sFields() []bt.LuaFieldDoc {\n\treturn []bt.LuaFieldDoc{\n", lowerFirst(record.GoName))
 	for _, field := range record.Fields {
-		fmt.Fprintf(buffer, "\t\t{Name: %q, Type: %q, Nullable: %t, Description: %q},\n",
-			field.LuaName, field.Type.API, field.Type.Nullable, field.Description)
+		fmt.Fprintf(buffer, "\t\t%s,\n", fieldDocExpression(field))
 	}
 	fmt.Fprintf(buffer, "\t}\n}\n\n")
+}
+
+// fieldDocExpression renders one LuaFieldDoc literal. A field whose own type is
+// a record carries that record's fields, so a nested value is documented to its
+// full depth instead of flattening to a bare table at the first level.
+func fieldDocExpression(field RecordField) string {
+	literal := fmt.Sprintf("{Name: %q, Type: %q, Nullable: %t, Description: %q",
+		field.LuaName, field.Type.API, field.Type.Nullable, field.Description)
+	if field.Type.Record != "" {
+		literal += fmt.Sprintf(", Class: %q, Fields: %sFields()", field.Type.Record, lowerFirst(field.Type.Record))
+	}
+	return literal + "}"
 }
 
 // emitEnums writes registration for every named string vocabulary found, so a
@@ -271,8 +282,12 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 		if group.Kind == KindBlackboardField {
 			register = "BlackboardField"
 		}
-		fmt.Fprintf(buffer, "\tbridge.%s(%q, bt.LuaFieldDoc{Name: %q, Type: %q, Nullable: %t, Description: %q}, %s,\n",
-			register, member.LuaName, member.LuaName, member.Return.Type.API, member.Return.Type.Nullable, member.Description, probe)
+		doc := fieldDocExpression(RecordField{
+			LuaName:     member.LuaName,
+			Type:        member.Return.Type,
+			Description: member.Description,
+		})
+		fmt.Fprintf(buffer, "\tbridge.%s(%q, bt.LuaFieldDoc%s, %s,\n", register, member.LuaName, doc, probe)
 		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[%s, %s]) luascript.Value {\n", blackboard, environment)
 		call := fmt.Sprintf("resolve(session).%s()", member.GoName)
 		expression, boxErr := boxExpression(member.Return.Type, "result", helpers)
@@ -312,14 +327,19 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 				fmt.Fprintf(buffer, "\t\t\t{Name: %q, Type: %q, Nullable: %t, Description: %q",
 					parameter.LuaName, parameter.Type.API, parameter.Type.Nullable, parameter.Description)
 				if parameter.Type.Record != "" {
-					fmt.Fprintf(buffer, ", Fields: %sFields()", lowerFirst(parameter.Type.Record))
+					fmt.Fprintf(buffer, ", Class: %q, Fields: %sFields()",
+						parameter.Type.Record, lowerFirst(parameter.Type.Record))
 				}
 				fmt.Fprintf(buffer, "},\n")
 			}
 			fmt.Fprintf(buffer, "\t\t},\n")
 		}
-		fmt.Fprintf(buffer, "\t\tReturns: %q,\n", returnsAPI(member.Return.Type))
+		fmt.Fprintf(buffer, "\t\tReturns: %q,\n", member.Return.Type.API)
+		if member.Return.Type.Nullable {
+			fmt.Fprintf(buffer, "\t\tNullable: true,\n")
+		}
 		if member.Return.Type.Record != "" {
+			fmt.Fprintf(buffer, "\t\tReturnClass: %q,\n", member.Return.Type.Record)
 			fmt.Fprintf(buffer, "\t\tReturnFields: %sFields(),\n", lowerFirst(member.Return.Type.Record))
 		}
 		fmt.Fprintf(buffer, "\t\tDescription: %q,\n\t}, %s,\n", member.Description, probe)
@@ -528,13 +548,6 @@ func probeExpression(valueType Type) (string, error) {
 
 // returnsAPI renders the API type of a result, widening a nullable value to a
 // union so generated editor types admit nil.
-func returnsAPI(valueType Type) string {
-	if valueType.Nullable {
-		return valueType.API + "|nil"
-	}
-	return valueType.API
-}
-
 func lowerFirst(name string) string {
 	if name == "" {
 		return name

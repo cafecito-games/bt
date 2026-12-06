@@ -4,6 +4,18 @@
 
 ---@alias BT.Stat "attack" | "defense" | "speed"
 
+---@class BT.Step
+---@field x integer Destination tile column.
+---@field y integer Destination tile row.
+
+---@class BT.Movement
+---@field state string One of idle, moving, or blocked.
+---@field next_step? BT.Step The tile the entity is gliding into, or nil when it stands at rest.
+
+---@class BT.SelfSnapshot
+---@field hp integer Current health points.
+---@field movement BT.Movement Where the acting entity stands and where it is headed.
+
 ---@class BT.BlackboardCustom
 ---@field get fun(key: string): boolean | integer | number | string | nil Reads the staged or committed value of key in tree-shared script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.
 ---@field set fun(key: string, value: boolean | integer | number | string | nil): boolean Stages a validated write into tree-shared script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.
@@ -20,37 +32,37 @@
 ---@field set fun(key: string, value: boolean | integer | number | string | nil): boolean Stages a validated write into this node instance's private script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.
 ---@field clear fun(key: string): boolean Stages clearing key in this node instance's private script memory; returns false on an undeclared key.
 
----@class BT.GapToTarget
----@field ref string Opaque reference accepted by other host calls.
----@field hp integer Current health points.
----@field distance integer Manhattan distance from the acting entity.
----@field has_line_of_sight boolean Whether a clear line of sight holds.
+---@class BT.Modifier
+---@field stat BT.Stat Which statistic the modifier changes.
+---@field value number The modifier's magnitude.
 
----@class BT.ObserveResult
----@field ref string Opaque reference accepted by other host calls.
----@field hp integer Current health points.
----@field distance integer Manhattan distance from the acting entity.
----@field has_line_of_sight boolean Whether a clear line of sight holds.
+---@class BT.Effect
+---@field id string Authored identifier of the effect.
+---@field remaining_ticks integer Ticks until the effect expires; zero when it is permanent.
+---@field modifiers BT.Modifier[] Every stat change the effect contributes.
 
----@class BT.VisibleResult
+---@class BT.Observed
 ---@field ref string Opaque reference accepted by other host calls.
 ---@field hp integer Current health points.
 ---@field distance integer Manhattan distance from the acting entity.
 ---@field has_line_of_sight boolean Whether a clear line of sight holds.
+---@field movement BT.Movement Where the entity is and where it is headed.
+---@field effects BT.Effect[] Every effect currently applied to the entity.
 
 ---@class BT.Context
 ---@field tick integer Current authoritative simulation tick.
+---@field self BT.SelfSnapshot Self is the acting entity's own snapshot, read without a call.
 ---@field self_hp integer SelfHP is the acting entity's current health points.
 ---@field blackboard BT.Blackboard Host blackboard fields plus tree-shared host-owned typed script memory (custom).
 ---@field state BT.State Host-owned typed memory private to this node instance, declared by the leaf's state_keys.
 ---@field distance fun(ref: string): integer Distance reports the gap between the acting entity and ref, and fails when ref names an entity that is not visible.
----@field gap_to fun(target: BT.GapToTarget | nil): integer GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around.
+---@field gap_to fun(target: BT.Observed | nil): integer GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around.
 ---@field is_boosted fun(stat: BT.Stat): boolean IsBoosted reports whether the acting entity currently has a buff on stat.
 ---@field is_cancelled fun(): boolean IsCancelled reports whether the host has asked the current tick to stop early, so a long survey can abandon its remaining work.
 ---@field last_order_tick fun(): integer | nil LastOrderTick reports the tick an order was last issued on, or nil when the acting entity has never been given one.
----@field observe fun(): BT.ObserveResult | nil Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
+---@field observe fun(): BT.Observed | nil Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
 ---@field scan fun(): integer Scan sweeps every visible entity and charges the leaf for the work, so a leaf cannot sweep without bound inside its per-tick budget.
 ---@field squad_size fun(): integer SquadSize reports how many allies share the acting entity's squad.
----@field visible fun(): BT.VisibleResult[] Visible returns every entity the acting entity can currently see, nearest first. The list is empty when nothing is visible.
+---@field visible fun(): BT.Observed[] Visible returns every entity the acting entity can currently see, nearest first. The list is empty when nothing is visible.
 ---@field boost fun(stat: BT.Stat): boolean Boost stages a buff on stat for the acting entity.
 ---@field flee fun(): boolean Flee stages a retreat toward the spawn anchor.
