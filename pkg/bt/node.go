@@ -26,6 +26,20 @@ type Tick[B, E any] struct {
 	Lua *LuaRuntime
 }
 
+// HostBlackboard returns a pointer to the host's typed blackboard state.
+//
+// A native Go node is trusted and runs outside the Lua transaction, so this is
+// a pointer into live state: a write through it lands immediately and is not
+// charged, staged, or rolled back. It is not what a Lua leaf reads --
+// ctx.blackboard is a filtered, charged, staged view the LuaBridge builds, and
+// LuaSession.Blackboard returns that staged copy instead.
+//
+// Prefer it to taking a local of tick.Blackboard.Data, which copies B: writes
+// through such a copy are lost, and neither the compiler nor go vet says so.
+func (tick *Tick[B, E]) HostBlackboard() *B {
+	return &tick.Blackboard.Data
+}
+
 // Node is the interface implemented by every behavior tree node.
 type Node[B, E any] interface {
 	Tick(tick *Tick[B, E]) Status

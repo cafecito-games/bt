@@ -98,6 +98,7 @@ func (app *cliApp) newRootCommand() *cobra.Command {
 
 	root.AddCommand(
 		app.newDescribeCommand(),
+		app.newCodegenCommand(),
 		app.newCheckCommand(),
 		app.newRenderCommand(),
 		app.newRunCommand(),

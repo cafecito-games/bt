@@ -280,7 +280,9 @@ luascript describe --definitions  # ---@meta definitions for the sandbox stdlib
 ```
 
 **2. The host surface** — your `ctx`. `bt` generates this from the registry, so
-the definitions cannot drift from the bridge they describe:
+the definitions cannot drift from the bridge they describe. Which Lua type each
+Go value becomes is luascript's own answer, the same one it gives for the
+sandbox surface above, so the two files cannot disagree:
 
 ```sh
 bt describe --definitions > tools/lua/bt.d.lua
@@ -303,19 +305,23 @@ hover documentation:
 
 ```lua
 ---@meta _
----@alias BT.Decision "success" | "failure" | "running"
+
+---The status a leaf returns.
+---@alias BT.Decision
+---| "failure"
+---| "running"
+---| "success"
 
 ---@class BT.State
----@field get fun(key: string): boolean | integer | number | string | nil Reads the staged or committed value of key in this node instance's private script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.
----@field set fun(key: string, value: boolean | integer | number | string | nil): boolean Stages a validated write into this node instance's private script memory, or clears the key when value is nil.
----@field clear fun(key: string): boolean Stages clearing key in this node instance's private script memory; returns false on an undeclared key.
+---@field clear fun(key: string): boolean # Stages clearing key in this node instance's private script memory; returns false on an undeclared key.
+---@field get fun(key: string): boolean | integer | number | string | nil # Reads the staged or committed value of key in this node instance's private script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.
+---@field set fun(key: string, value: boolean | integer | number | string | nil): boolean # Stages a validated write into this node instance's private script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.
 
 ---@class BT.Context
----@field tick integer Current authoritative simulation tick.
----@field env table Read-only frozen table decoded from the tick's JSON --env input.
----@field blackboard BT.Blackboard Host blackboard fields plus tree-shared host-owned typed script memory (custom).
----@field state BT.State Host-owned typed memory private to this node instance.
----@field emit fun(name: string, payload?: any): boolean Stages an event on the events channel.
+---@field blackboard BT.Blackboard # Host blackboard fields plus tree-shared host-owned typed script memory (custom).
+---@field emit fun(name: string, payload?: any): boolean # Stages an event emitted if the leaf returns running or success; discarded on failure or fault.
+---@field env table # Read-only frozen table decoded from the tick's JSON --env input (empty table when omitted).
+---@field state BT.State # Host-owned typed memory private to this node instance, declared by the leaf's state_keys.
 ```
 
 Structure comes from the spec, not from naming luck. A query named
@@ -379,6 +385,8 @@ command takes `--json`; exit codes are `0` ok, `1` validation/test/fault
 failure, `2` invalid invocation.
 
 ```sh
+brew install cafecito-games/tap/bt
+# or
 go install github.com/cafecito-games/bt/cmd/bt@latest
 ```
 
@@ -495,17 +503,22 @@ type definitions — see [Editor tooling](#editor-tooling).
 
 ## Examples
 
+New to the Lua authoring path? [`docs/tutorial.md`](docs/tutorial.md) walks a
+host from plain Go declarations to designers writing leaves with autocomplete
+and hover docs.
+
 | | |
 |---|---|
 | [`examples/guard`](examples/guard) | Native Go nodes, a struct-backed ECS blackboard, a custom Lua bridge, and build-time parameter binding. |
 | [`examples/sentry`](examples/sentry) | A CLI-only tree: shared blackboard keys, two typed Lua leaves, a scenario fixture, and a `lua-language-server` workspace. |
+| [`examples/codegen`](examples/codegen) | The generated path: a host surface declared as plain Go, with `bt codegen` producing the bridge and the editor types. |
 
 ## Development
 
 Requires Go 1.26+, [Task](https://taskfile.dev), and `golangci-lint` v2.
 
 ```sh
-task ci          # format check, vet, lint, race tests, CGO-disabled build
+task ci          # format check, tidy check, vet, lint, race tests, CGO-disabled build
 task test        # full suite, uncached
 task test:race   # race detector
 task bench       # benchmarks with allocation counts

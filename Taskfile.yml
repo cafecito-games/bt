@@ -65,10 +65,16 @@ tasks:
     cmds:
       - golangci-lint fmt --diff
 
+  tidy:check:
+    desc: Verify go.mod and go.sum are tidy
+    cmds:
+      - go mod tidy -diff
+
   ci:
     desc: Run all CI checks locally
     cmds:
       - task: format:check
+      - task: tidy:check
       - task: header:check
       - task: vet
       - task: lint

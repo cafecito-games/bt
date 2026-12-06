@@ -203,7 +203,10 @@ func TestCLIDescribeDefinitions(t *testing.T) {
 
 	definitions := stdout.String()
 	assert.True(t, strings.HasPrefix(definitions, "---@meta _\n"), definitions)
-	assert.Contains(t, definitions, `---@alias BT.Decision "success" | "failure" | "running"`)
+	assert.Contains(t, definitions, "---@alias BT.Decision")
+	for _, status := range []string{"success", "failure", "running"} {
+		assert.Contains(t, definitions, `---| "`+status+`"`)
+	}
 	assert.Contains(t, definitions, "---@class BT.Context")
 	assert.Contains(t, definitions, "---@field tick integer")
 	assert.Contains(t, definitions, "---@field emit fun(name: string, payload?: any): boolean")
@@ -247,4 +250,22 @@ func TestSentryExampleDefinitionsAreCurrent(t *testing.T) {
 	assert.Equal(t, string(committed), stdout.String(),
 		"examples/sentry/tools/lua/bt.d.lua is stale; regenerate it with "+
 			"`go run ./cmd/bt describe --definitions > examples/sentry/tools/lua/bt.d.lua`")
+}
+
+// The codegen example commits generated bridge registration. Regenerate with:
+//
+//	go generate ./examples/codegen
+func TestCodegenExampleIsCurrent(t *testing.T) {
+	t.Parallel()
+
+	packageDir := filepath.Join("..", "..", "examples", "codegen")
+	committed, err := os.ReadFile(filepath.Join(packageDir, "surface_gen.go"))
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"codegen", packageDir}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+
+	assert.Equal(t, string(committed), stdout.String(),
+		"examples/codegen/surface_gen.go is stale; regenerate it with `go generate ./examples/codegen`")
 }

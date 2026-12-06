@@ -256,10 +256,13 @@ func (value *MemoryValue) UnmarshalJSON(data []byte) error {
 
 // MemoryKeyDeclaration declares one host-owned typed memory key for either a
 // Lua leaf's per-node state (ctx.state) or a tree's shared blackboard memory.
+//
+// Its fields carry doc tags so a generated tree-editor schema publishes the
+// same descriptions the Go source states, as TreeDocument's do.
 type MemoryKeyDeclaration struct {
-	Name    string          `json:"name"`
-	Type    MemoryValueType `json:"type"`
-	Default *MemoryValue    `json:"default,omitempty"`
+	Name    string          `json:"name" doc:"Key name a leaf reads and writes. Under the strict memory policy, a key absent from this list faults the leaf."`
+	Type    MemoryValueType `json:"type" doc:"Declared value type. A write of any other type is refused without mutating."`
+	Default *MemoryValue    `json:"default,omitempty" doc:"Value the key reads as before anything is written. Absent means the key reads as nil."`
 }
 
 func cloneMemoryKeyDeclarations(declarations []MemoryKeyDeclaration) []MemoryKeyDeclaration {
