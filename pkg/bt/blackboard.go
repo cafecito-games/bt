@@ -280,12 +280,11 @@ func decodeScalarMemoryValue[T BlackboardScalar](stored MemoryValue) (T, bool) {
 }
 
 var reservedBlackboardFieldNames = map[string]struct{}{
-	"get":           {},
-	"set":           {},
-	"clear":         {},
-	"custom":        {},
-	"read":          {},
-	"__field_names": {},
+	"get":    {},
+	"set":    {},
+	"clear":  {},
+	"custom": {},
+	"read":   {},
 }
 
 type hostBlackboardField[B any] struct {

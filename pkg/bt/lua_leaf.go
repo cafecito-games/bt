@@ -118,16 +118,17 @@ func IsValidLuaLeafType(nodeType string) bool {
 }
 
 type compiledLuaLeaf[B, E any] struct {
-	descriptor       LuaLeafDescriptor
-	sourceName       string
-	chunk            *luascript.Chunk
-	bridge           *LuaBridge[B, E]
-	trampolineConfig luascript.Value
-	contextFieldList luascript.Value
-	bbFieldList      luascript.Value
-	params           map[string]paramField
-	paramKeys        []string
-	stateSchema      *compiledMemorySchema
+	descriptor        LuaLeafDescriptor
+	sourceName        string
+	chunk             *luascript.Chunk
+	bridge            *LuaBridge[B, E]
+	hostHandleType    *luascript.HandleType
+	trampolineConfig  luascript.Value
+	contextFieldNames []string
+	bbFieldNames      []string
+	params            map[string]paramField
+	paramKeys         []string
+	stateSchema       *compiledMemorySchema
 }
 
 // ValidateLuaLeaf validates and compiles a single Lua leaf descriptor against
@@ -160,11 +161,23 @@ func (registry *Registry[B, E, P]) compileLuaLeaves(
 
 	compiled := make(map[string]*compiledLuaLeaf[B, E], len(descriptors))
 	types := make([]string, 0, len(descriptors))
+	hostHandleType, err := bridge.buildHostHandleType()
+	if err != nil {
+		return nil, nil, err
+	}
 	sharedConfig := bridge.buildTrampolineConfig()
-	sharedContextFields := luaFrozenStringList(bridge.allContextDataFieldNames())
-	sharedBBFields := luaFrozenStringList(bridge.allBlackboardDataFieldNames())
+	sharedContextFieldNames := bridge.allContextDataFieldNames()
+	sharedBBFieldNames := bridge.allBlackboardDataFieldNames()
 	for index := range descriptors {
-		leaf, compileErr := registry.compileLuaLeaf(descriptors[index], bridge, probeVM, sharedConfig, sharedContextFields, sharedBBFields)
+		leaf, compileErr := registry.compileLuaLeaf(
+			descriptors[index],
+			bridge,
+			probeVM,
+			hostHandleType,
+			sharedConfig,
+			sharedContextFieldNames,
+			sharedBBFieldNames,
+		)
 		if compileErr != nil {
 			return nil, nil, compileErr
 		}
@@ -186,9 +199,10 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 	descriptor LuaLeafDescriptor,
 	bridge *LuaBridge[B, E],
 	probeVM *luascript.VM,
+	hostHandleType *luascript.HandleType,
 	trampolineConfig luascript.Value,
-	contextFieldList luascript.Value,
-	bbFieldList luascript.Value,
+	contextFieldNames []string,
+	bbFieldNames []string,
 ) (*compiledLuaLeaf[B, E], error) {
 	sourceName := descriptor.SourceName
 	if sourceName == "" {
@@ -338,16 +352,17 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 		SourceName: sourceName,
 	}
 	return &compiledLuaLeaf[B, E]{
-		descriptor:       clonedDescriptor,
-		sourceName:       sourceName,
-		chunk:            chunk,
-		bridge:           bridge,
-		trampolineConfig: trampolineConfig,
-		contextFieldList: contextFieldList,
-		bbFieldList:      bbFieldList,
-		params:           params,
-		paramKeys:        paramKeys,
-		stateSchema:      stateSchema,
+		descriptor:        clonedDescriptor,
+		sourceName:        sourceName,
+		chunk:             chunk,
+		bridge:            bridge,
+		hostHandleType:    hostHandleType,
+		trampolineConfig:  trampolineConfig,
+		contextFieldNames: contextFieldNames,
+		bbFieldNames:      bbFieldNames,
+		params:            params,
+		paramKeys:         paramKeys,
+		stateSchema:       stateSchema,
 	}, nil
 }
 

@@ -73,7 +73,7 @@ func newCLIRegistry(allowDynamicMemory bool) (*bt.Registry[bt.Empty, *cliEnv, bt
 			Description: "Stages an event emitted if the leaf returns running or success; discarded on failure or fault.",
 		},
 		luascript.Bool(false),
-		func(session *bt.LuaSession[bt.Empty, *cliEnv], call *luascript.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[bt.Empty, *cliEnv], call *bt.HostCall) (luascript.Value, error) {
 			name, argErr := call.ArgString(0)
 			if argErr != nil || name == "" || len(name) > bt.MaxMemoryStringBytes {
 				return luascript.Bool(false), nil

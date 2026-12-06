@@ -53,7 +53,7 @@ func main() {
 		"flee",
 		bt.LuaActionDoc{Name: "flee", Returns: "bool", Description: "Emit a flee action toward home."},
 		luascript.Bool(false),
-		func(session *bt.LuaSession[GuardBlackboard, *WorldEnv], _ *luascript.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[GuardBlackboard, *WorldEnv], _ *bt.HostCall) (luascript.Value, error) {
 			session.Blackboard().Alerted = true
 			session.MarkBlackboardDirty()
 			session.StageIntent(func(env *WorldEnv) {

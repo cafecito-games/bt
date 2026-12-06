@@ -92,7 +92,7 @@ func newECSRegistry(t *testing.T) *bt.Registry[ecsBlackboard, *ecsEnv, bt.Empty]
 		false,
 		bt.LuaFunctionDoc{Name: "blackboard.target_ref", Returns: "string|nil"},
 		luascript.Nil(),
-		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *luascript.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *bt.HostCall) (luascript.Value, error) {
 			if session.Blackboard().TargetID == 0 {
 				return luascript.Nil(), nil
 			}
@@ -103,7 +103,7 @@ func newECSRegistry(t *testing.T) *bt.Registry[ecsBlackboard, *ecsEnv, bt.Empty]
 		"lock_target",
 		bt.LuaActionDoc{Name: "lock_target", Returns: "bool"},
 		luascript.Bool(false),
-		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], call *luascript.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], call *bt.HostCall) (luascript.Value, error) {
 			raw, err := call.ArgString(0)
 			if err != nil || !strings.HasPrefix(raw, "ent_") {
 				return luascript.Bool(false), nil
@@ -473,7 +473,7 @@ func TestCustomStagerRollback(t *testing.T) {
 		"set_tag",
 		bt.LuaActionDoc{Name: "set_tag", Returns: "bool"},
 		luascript.Bool(false),
-		func(session *bt.LuaSession[mapHostBoard, bt.Empty], call *luascript.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[mapHostBoard, bt.Empty], call *bt.HostCall) (luascript.Value, error) {
 			key, err := call.ArgString(0)
 			if err != nil {
 				return luascript.Bool(false), nil
@@ -589,6 +589,111 @@ func TestLuaCompileRejectsNonCallableChunk(t *testing.T) {
 	})
 	var compileErr *bt.LuaLeafCompileError
 	require.ErrorAs(t, err, &compileErr)
+}
+
+func TestLuaPairsDeterministicAndSessionPooledHandle(t *testing.T) {
+	t.Parallel()
+
+	itemHandleType, err := luascript.NewHandleType("TestItem", luascript.HandleTypeOptions{
+		Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+			value, _ := call.Receiver().(int64)
+			if field == "score" {
+				return luascript.Int(value), nil
+			}
+			return luascript.Nil(), nil
+		},
+	})
+	require.NoError(t, err)
+
+	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
+	bridge.Field(
+		"self_hp",
+		bt.LuaFieldDoc{Name: "self_hp", Type: "int32"},
+		luascript.Int(100),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			return luascript.Int(int64(session.Env().SelfHP))
+		},
+	)
+	bridge.Field(
+		"item",
+		bt.LuaFieldDoc{Name: "item", Type: "handle"},
+		luascript.Nil(),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			return session.NewHandle(itemHandleType, int64(77))
+		},
+	)
+	bridge.Field(
+		"absent",
+		bt.LuaFieldDoc{Name: "absent", Type: "nil", Nullable: true},
+		luascript.Nil(),
+		func(_ *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			return luascript.Nil()
+		},
+	)
+
+	registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:pairs-and-handle",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx, args)
+	if ctx.__field_names ~= nil or ctx.blackboard.__field_names ~= nil then
+		return "failure"
+	end
+	if ctx.item.score ~= 77 then
+		return "failure"
+	end
+	local ctx_keys = {}
+	for k in pairs(ctx) do
+		ctx_keys[#ctx_keys + 1] = k
+	end
+	local bb_keys = {}
+	for k in pairs(ctx.blackboard) do
+		bb_keys[#bb_keys + 1] = k
+	end
+	ctx.blackboard.custom.set("ctx_keys", table.concat(ctx_keys, ","))
+	ctx.blackboard.custom.set("bb_keys", table.concat(bb_keys, ","))
+	return "success"
+end
+`),
+	}
+
+	treeJSON := []byte(`{
+		"schema_version": 1,
+		"name": "pairs-test",
+		"shared_blackboard_keys": [
+			{"name": "ctx_keys", "type": "string"},
+			{"name": "bb_keys", "type": "string"}
+		],
+		"root": {"type": "lua:pairs-and-handle"}
+	}`)
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"pairs-test.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+	require.NoError(t, runtime.PinHandleType(itemHandleType))
+
+	blackboard := &bt.Blackboard[ecsBlackboard]{Data: ecsBlackboard{HomeX: 5}}
+	status := set.MustBuild("pairs-test", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+		Number:     1,
+		Blackboard: blackboard,
+		Env:        &ecsEnv{SelfHP: 42},
+		Lua:        runtime,
+	})
+	assert.Equal(t, bt.Success, status)
+	assert.Empty(t, runtime.Faults())
+
+	ctxKeys, ok := blackboard.GetSharedValue("ctx_keys")
+	require.True(t, ok)
+	assert.Equal(t, "blackboard,item,self_hp,state,tick", ctxKeys.StringValue)
+
+	bbKeys, ok := blackboard.GetSharedValue("bb_keys")
+	require.True(t, ok)
+	assert.Equal(t, "alerted,custom,home_x,note,read,set,waypoint", bbKeys.StringValue)
 }
 
 func BenchmarkLuaLeafTick(b *testing.B) {
