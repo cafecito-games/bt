@@ -495,10 +495,15 @@ type definitions — see [Editor tooling](#editor-tooling).
 
 ## Examples
 
+New to the Lua authoring path? [`docs/tutorial.md`](docs/tutorial.md) walks a
+host from plain Go declarations to designers writing leaves with autocomplete
+and hover docs.
+
 | | |
 |---|---|
 | [`examples/guard`](examples/guard) | Native Go nodes, a struct-backed ECS blackboard, a custom Lua bridge, and build-time parameter binding. |
 | [`examples/sentry`](examples/sentry) | A CLI-only tree: shared blackboard keys, two typed Lua leaves, a scenario fixture, and a `lua-language-server` workspace. |
+| [`examples/codegen`](examples/codegen) | The generated path: a host surface declared as plain Go, with `bt codegen` producing the bridge and the editor types. |
 
 ## Development
 

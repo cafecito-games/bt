@@ -1,0 +1,364 @@
+# Adopting the Lua authoring workflow
+
+This tutorial takes a Go host from "designers can't touch the AI" to "designers
+write Lua leaves with autocomplete, hover docs, and errors in their editor" —
+without the host hand-maintaining a line of binding or documentation code.
+
+Everything here is a tour of [`examples/codegen`](../examples/codegen). Every
+command works against a fresh checkout; run them as you read.
+
+## What you end up with
+
+Three generated artifacts, all derived from ordinary Go, all guarded in CI:
+
+| Artifact | Generated from | Who reads it |
+|---|---|---|
+| `surface_gen.go` | your Go types and doc comments | the engine, at registry build |
+| `tools/lua/bt.d.lua` | your registry | the designer's editor |
+| `.luarc.json` | `luascript describe --luarc` | the designer's editor |
+
+And one rule that makes the whole thing hold: **a doc comment on a Go field is
+the hover text a designer sees.** There is no second place to update.
+
+## Before you start
+
+- Go 1.26+
+- [`lua-language-server`](https://luals.github.io) — `brew install lua-language-server`
+- The `luascript` CLI — `brew install cafecito-games/tap/luascript`
+- This repo's CLI — `go build -o bt ./cmd/bt`, or `go run ./cmd/bt` as below
+
+## Step 1 — Declare the surface as plain Go
+
+A *group* is a struct embedding one of three markers. Its exported methods are
+the surface; nothing else is exposed.
+
+```go
+// Queries are charged, read-only host functions on ctx.
+type Queries struct {
+    bt.QueryGroup
+    world *World
+}
+
+// Observe returns a snapshot of the current target, or nil when nothing is
+// tracked or the target is no longer visible.
+func (q *Queries) Observe() *Observed { return q.world.Target }
+
+// IsBoosted reports whether the acting entity currently has a buff on stat.
+func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
+```
+
+| Marker | Becomes | Called as |
+|---|---|---|
+| `bt.FieldGroup` | lazily resolved read-only values | `ctx.self_hp` |
+| `bt.QueryGroup` | charged read-only functions | `ctx.observe()` |
+| `bt.ActionGroup` | charged mutating actions | `ctx.flee()` |
+
+Field groups take no parameters — a field is read without a call. Put anything
+with arguments in a query or action group.
+
+Structs you return become records with their own editor class, and their field
+comments become field documentation:
+
+```go
+// Observed is a snapshot of one visible entity.
+type Observed struct {
+    // Opaque reference accepted by other host calls.
+    Ref string
+    // Manhattan distance from the acting entity.
+    Distance int32
+}
+```
+
+A named string type with package-scope constants becomes a closed vocabulary,
+with no annotation at all:
+
+```go
+// Stat names a character statistic a buff may modify.
+type Stat string
+
+// The closed vocabulary of modifiable statistics.
+const (
+    StatAttack  Stat = "attack"
+    StatDefense Stat = "defense"
+    StatSpeed   Stat = "speed"
+)
+```
+
+Designers then get `"attack" | "defense" | "speed"` as completions, and a typo
+is an editor error.
+
+### What gets derived
+
+| In Go | On the Lua side |
+|---|---|
+| `SelfHP` | `self_hp` |
+| `int32`, `int64` | `integer` |
+| `float32`, `float64` | `number` |
+| `*Observed` | `Observed \| nil` |
+| `Stat` (named string + constants) | `"attack" \| "defense" \| "speed"` |
+| doc comment | hover documentation |
+
+`//bt:name other_name` overrides a name camel-to-snake cannot produce. It is
+the only directive, and most surfaces never need it.
+
+## Step 2 — Generate the bridge
+
+```sh
+go run ./cmd/bt codegen ./examples/codegen --out surface_gen.go
+```
+
+```
+ok: wrote examples/codegen/surface_gen.go (3 group(s), 5 member(s), 1 record(s), 1 enum(s))
+```
+
+Wire it into the package so nobody has to remember the command:
+
+```go
+//go:generate go run ../../cmd/bt codegen . --out surface_gen.go
+```
+
+The generated file holds a `Register<Group>` function per group, the
+argument decoding, the return boxing, and the documentation trees. Commit it.
+
+## Step 3 — Wire the groups to a registry
+
+Generated registration takes a *resolver*: a function that produces the group
+for one leaf invocation. That is where per-tick host state enters, and it is
+why groups never become globals.
+
+```go
+func NewBridge() *bt.LuaBridge[bt.Empty, *World] {
+    bridge := bt.MustNewLuaBridge[bt.Empty, *World]()
+    RegisterFields(bridge, NewFields)
+    RegisterQueries(bridge, NewQueries)
+    RegisterActions(bridge, NewActions)
+    return bridge
+}
+
+func NewQueries(session *bt.LuaSession[bt.Empty, *World]) *Queries {
+    return &Queries{world: session.Env()}
+}
+```
+
+Keep the registry construction in one function. The engine, the generated
+editor types, and your tests should all describe the same surface:
+
+```go
+func NewRegistry() (*bt.Registry[bt.Empty, *World, bt.Empty], error) {
+    registry := bt.NewRegistry[bt.Empty, *World, bt.Empty]().SetLuaBridge(NewBridge())
+    if err := RegisterSurfaceEnums(registry); err != nil {
+        return nil, err
+    }
+    return registry, nil
+}
+```
+
+## Step 4 — Generate the editor types
+
+**This is the step most people get wrong.** `bt describe --definitions`
+describes the *CLI's* surface — one field and one action. It knows nothing
+about your host. Your registry has to render its own, which takes about ten
+lines:
+
+```go
+registry, err := codegen.NewRegistry()
+if err != nil {
+    log.Fatal(err)
+}
+definitions, err := registry.LuaDefinitions(bt.LuaDefinitionsOptions{
+    Header: []string{"Generated by `go generate ./examples/codegen`. Do not edit."},
+})
+```
+
+See [`cmd/gendefs`](../examples/codegen/cmd/gendefs) for the whole program, and
+add it to the same generate line:
+
+```go
+//go:generate go run ./cmd/gendefs tools/lua/bt.d.lua
+```
+
+Now one command rebuilds both artifacts:
+
+```sh
+go generate ./examples/codegen
+```
+
+Your Go doc comment has arrived where a designer will read it:
+
+```lua
+---@field observe fun(): BT.ObserveResult | nil Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
+```
+
+Pass `Namespace` to prefix the classes with something of your own — `WorldBT`
+gives `WorldBT.Context`.
+
+## Step 5 — Set up the editor workspace
+
+Your definitions cover the host surface. The *sandbox* surface — which Lua 5.5
+builtins actually exist — comes from luascript:
+
+```sh
+luascript describe --luarc          # which builtins to disable
+luascript describe --definitions    # stdlib type definitions
+```
+
+Put a `.luarc.json` beside your leaves, merging the builtin map with a library
+path pointing at your definitions:
+
+```json
+{
+  "runtime.version": "Lua 5.5",
+  "runtime.builtin": {
+    "basic": "disable",
+    "debug": "disable",
+    "io": "disable",
+    "os": "disable",
+    "package": "disable",
+    "string": "disable"
+  },
+  "workspace.library": ["tools/lua"]
+}
+```
+
+## Step 6 — Write a leaf
+
+Three annotations connect a leaf to everything above:
+
+```lua
+-- Retreats when wounded, otherwise keeps a speed buff up while a target is
+-- close enough to matter.
+---@param ctx BT.Context
+---@return BT.Decision
+local function guard(ctx)
+	local target = ctx.observe()
+	if target == nil or target.distance > 3 then
+		return "failure"
+	end
+
+	if ctx.self_hp < 40 then
+		ctx.flee()
+		return "success"
+	end
+
+	if not ctx.is_boosted("speed") then
+		ctx.boost("speed")
+	end
+	return "running"
+end
+
+return guard
+```
+
+Check it:
+
+```sh
+lua-language-server --check examples/codegen --checklevel=Information
+```
+
+```
+Diagnosis completed, no problems found
+```
+
+Now break something — change `ctx.observe` to `ctx.observer` — and check again:
+
+```
+examples/codegen/lua/guard.lua:7:21 [Warning] Undefined field `observer`. (undefined-field)
+```
+
+That error came from a Go doc comment and a Go signature. Nobody wrote it down
+twice.
+
+## Step 7 — Test the leaf
+
+Embed the same file your editor checks, so the annotated source a designer
+edits is the source your tests execute:
+
+```go
+//go:embed lua/guard.lua
+var guardLeaf []byte
+
+leaf := bt.LuaLeafDescriptor{
+    Type:       "lua:guard",
+    APIVersion: bt.LuaLeafAPIVersion,
+    Source:     guardLeaf,
+    SourceName: "lua/guard.lua",
+}
+```
+
+See [`surface_test.go`](../examples/codegen/surface_test.go) for the full
+example, which exercises a nil projection, an enum round-trip, and an action
+committing on success.
+
+For leaves that live on disk with JSON manifests, `bt test --cases` runs
+declarative multi-tick scenarios instead. See the
+[README](../README.md#bt-test--declarative-scenarios).
+
+## Step 8 — Guard it in CI
+
+Generated files rot the moment someone edits Go and forgets to regenerate. All
+three checks are cheap:
+
+```sh
+# The generated bridge matches the Go source.
+go generate ./examples/codegen && git diff --exit-code
+
+# The leaves type-check against the generated definitions.
+lua-language-server --check examples/codegen --checklevel=Information
+
+# The trees and leaves compile.
+go run ./cmd/bt check --lua-dir <your-lua-dir> <your-tree.json>
+```
+
+This repo does the first as a Go test instead, which keeps it inside
+`task test`: see `TestCodegenExampleIsCurrent` and
+`TestCommittedDefinitionsAreCurrent`.
+
+## Adopting incrementally
+
+You do not have to convert everything at once. Generated registration uses the
+same public bridge API as hand-written registration, so the two coexist:
+
+1. Pick one group — a read-only query group is the easiest first move.
+2. Add the marker, move those methods onto it, delete the hand-written
+   `bridge.Query` calls for exactly those methods.
+3. Regenerate, run your tests.
+4. Repeat.
+
+Anything the generator does not support yet stays hand-written next to it.
+
+## What the generator refuses, and why
+
+It fails closed rather than guessing, because a silently dropped member is a
+surface that disagrees with its own documentation.
+
+| Refused | Why |
+|---|---|
+| A group embedding a non-marker type | Go promotes the embedded methods, widening your Lua surface without anyone declaring them |
+| A signature it cannot map | Better a build error than a member missing from the docs |
+| Two methods colliding after snake_case | `SelfHP` and `Self_HP` both want `self_hp` |
+| An undocumented exported member | The documentation is the deliverable; pass `--require-docs=false` to allow it |
+| A method returning zero or several values | A Lua surface member returns exactly one |
+
+## Current limits
+
+`bt codegen` is new. Today it does not support:
+
+- **lists of records** — `[]Observed` is refused; a single record and lists of
+  scalars are fine
+- **nullable scalars** — `*int32` is refused; `*Observed` is fine
+- **parameter descriptions** — Go has no per-parameter doc comment, so
+  parameters are typed but undocumented
+- **lazy projection** — records project as eager tables, which is worth
+  measuring before you expose a large record on a hot path
+
+Hand-written registration covers all of these in the meantime, and mixes freely
+with generated groups.
+
+## Where to look next
+
+| | |
+|---|---|
+| [`examples/codegen`](../examples/codegen) | Everything in this tutorial, as a working package |
+| [`examples/sentry`](../examples/sentry) | The CLI-only path: tree JSON, Lua leaves on disk, scenario fixtures |
+| [`examples/guard`](../examples/guard) | Hand-written bridge registration, for comparison |
+| [README](../README.md#editor-tooling) | Reference for the editor tooling described here |

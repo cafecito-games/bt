@@ -8,6 +8,7 @@ package codegen
 import "github.com/cafecito-games/bt/pkg/bt"
 
 //go:generate go run ../../cmd/bt codegen . --out surface_gen.go
+//go:generate go run ./cmd/gendefs tools/lua/bt.d.lua
 
 // Stat names a character statistic a buff may modify.
 type Stat string
