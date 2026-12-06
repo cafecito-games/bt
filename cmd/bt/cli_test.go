@@ -1,0 +1,195 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func writeCLIFixture(t *testing.T) (treePath, luaDir, casesPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	luaDir = filepath.Join(dir, "lua")
+	require.NoError(t, os.MkdirAll(luaDir, 0o755))
+
+	leafManifest := `{
+		"type": "lua:hp-check",
+		"api_version": 1,
+		"params": [{"name": "threshold", "kind": "int32"}],
+		"state_keys": [{"name": "alerts", "type": "int32", "default": 0}],
+		"source_file": "hp_check.lua"
+	}`
+	leafSource := `return function(ctx, args)
+		if ctx.env.hp == nil or ctx.env.hp >= args.threshold then
+			return "failure"
+		end
+		local alerts = ctx.state.get("alerts") + 1
+		ctx.state.set("alerts", alerts)
+		ctx.blackboard.set("alert_count", alerts)
+		ctx.emit("low_hp", { hp = ctx.env.hp, alerts = alerts })
+		return "running"
+	end`
+
+	require.NoError(t, os.WriteFile(filepath.Join(luaDir, "hp_check.json"), []byte(leafManifest), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(luaDir, "hp_check.lua"), []byte(leafSource), 0o600))
+
+	idleManifest := `{
+		"type": "lua:idle",
+		"api_version": 1,
+		"source_file": "idle.lua"
+	}`
+	idleSource := `return function(ctx, args)
+		ctx.emit("idle")
+		return "success"
+	end`
+	require.NoError(t, os.WriteFile(filepath.Join(luaDir, "idle.json"), []byte(idleManifest), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(luaDir, "idle.lua"), []byte(idleSource), 0o600))
+
+	treeJSON := `{
+		"schema_version": 1,
+		"name": "scout",
+		"shared_blackboard_keys": [
+			{"name": "alert_count", "type": "int32", "default": 0}
+		],
+		"root": {
+			"type": "Selector",
+			"children": [
+				{
+					"type": "lua:hp-check",
+					"label": "flee",
+					"params": {"threshold": 30}
+				},
+				{
+					"type": "lua:idle",
+					"label": "idle"
+				}
+			]
+		}
+	}`
+	treePath = filepath.Join(dir, "scout.json")
+	require.NoError(t, os.WriteFile(treePath, []byte(treeJSON), 0o600))
+
+	casesJSON := `{
+		"cases": [
+			{
+				"name": "low hp triggers flee then recovers to idle",
+				"ticks": [
+					{
+						"env": {"hp": 15},
+						"expect_status": "running",
+						"expect_active_labels": ["flee"],
+						"expect_events": [{"name": "low_hp", "payload": {"hp": 15, "alerts": 1}}],
+						"expect_blackboard": {"alert_count": 1},
+						"expect_no_faults": true
+					},
+					{
+						"env": {"hp": 80},
+						"expect_status": "success",
+						"expect_active_labels": ["idle"],
+						"expect_events": [{"name": "idle"}],
+						"expect_blackboard": {"alert_count": 1},
+						"expect_no_faults": true
+					}
+				]
+			}
+		]
+	}`
+	casesPath = filepath.Join(dir, "cases.json")
+	require.NoError(t, os.WriteFile(casesPath, []byte(casesJSON), 0o600))
+	return treePath, luaDir, casesPath
+}
+
+func TestCLIDescribeCheckRenderRunAndTest(t *testing.T) {
+	t.Parallel()
+
+	treePath, luaDir, casesPath := writeCLIFixture(t)
+
+	// describe --json
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"describe", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	var desc describeReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &desc))
+	assert.True(t, desc.OK)
+	assert.Equal(t, 1, desc.API.TreeSchemaVersion)
+	assert.NotEmpty(t, desc.Commands)
+
+	// check --json
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"check", "--json", "--lua-dir", luaDir, treePath}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	var checked checkReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &checked))
+	assert.True(t, checked.OK)
+	require.Len(t, checked.Trees, 1)
+	assert.Equal(t, "scout", checked.Trees[0].Name)
+	assert.Len(t, checked.LuaLeaves, 2)
+
+	// check --json on invalid tree returns exit code 1 with structured diagnostic.
+	stdout.Reset()
+	stderr.Reset()
+	badTree := `{"schema_version": 99, "name": "bad", "root": {"type": "Selector", "children": []}}`
+	code = runCLI([]string{"check", "--json", "-"}, strings.NewReader(badTree), &stdout, &stderr)
+	assert.Equal(t, exitCodeFailure, code)
+	var badChecked checkReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &badChecked))
+	assert.False(t, badChecked.OK)
+	require.Len(t, badChecked.Diagnostics, 1)
+	assert.Equal(t, "schema_version", badChecked.Diagnostics[0].Code)
+
+	// render --json
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"render", "--json", "--lua-dir", luaDir, treePath}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	var rendered renderReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &rendered))
+	assert.True(t, rendered.OK)
+	assert.Len(t, rendered.Outline, 3)
+	assert.Len(t, rendered.Labels, 2)
+
+	// run --json
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"run", "--json",
+		"--lua-dir", luaDir,
+		"--ticks", "2",
+		"--env", `{"hp": 10}`,
+		"--fail-on-fault",
+		treePath,
+	}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	var runOut runReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &runOut))
+	assert.True(t, runOut.OK)
+	require.Len(t, runOut.Ticks, 2)
+	assert.Equal(t, "running", runOut.Ticks[0].Status)
+	assert.InDelta(t, float64(2), runOut.Ticks[1].Blackboard["alert_count"], 1e-9)
+
+	// test --json --cases
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{
+		"test", "--json",
+		"--lua-dir", luaDir,
+		"--cases", casesPath,
+		treePath,
+	}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	var testOut testReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &testOut))
+	assert.True(t, testOut.OK)
+	assert.Equal(t, 1, testOut.Passed)
+	assert.Equal(t, 0, testOut.Failed)
+}
