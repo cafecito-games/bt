@@ -57,6 +57,43 @@ type World struct {
 	TickSeen      int64
 }
 
+// Squad is the host blackboard: state every node in one tree shares for the
+// duration of a tick, committed together when a leaf returns cleanly.
+type Squad struct {
+	// Alerts counts how many leaves have raised an alarm this tick.
+	Alerts int32
+	// LeaderRef is the entity the squad rallies to.
+	LeaderRef string
+}
+
+// SquadFields expose host blackboard values under ctx.blackboard, read without
+// a call. Holding the blackboard is safe here because nothing writes it.
+type SquadFields struct {
+	bt.BlackboardFieldGroup
+	squad *Squad
+}
+
+// LeaderRef is the entity the squad is currently rallying to.
+func (f *SquadFields) LeaderRef() string { return f.squad.LeaderRef }
+
+// SquadMethods update the host blackboard under ctx.blackboard. It holds no
+// *Squad: writing through the handle is what marks the blackboard dirty, so a
+// change committed by one leaf is visible to the next.
+type SquadMethods struct {
+	bt.BlackboardMethodGroup
+}
+
+// RaiseAlert records that the acting entity saw something worth sharing, and
+// reports the squad's alert count including this one.
+func (m *SquadMethods) RaiseAlert(board bt.BlackboardWriter[Squad]) int32 {
+	var total int32
+	board.Update(func(squad *Squad) {
+		squad.Alerts++
+		total = squad.Alerts
+	})
+	return total
+}
+
 // Fields are lazily resolved read-only values on ctx.
 type Fields struct {
 	bt.FieldGroup
@@ -138,17 +175,27 @@ func (a *Actions) Boost(stage bt.Intents[*World], stat Stat) bool {
 	return true
 }
 
+// NewSquadFields resolves the blackboard field group for one leaf invocation.
+func NewSquadFields(session *bt.LuaSession[Squad, *World]) *SquadFields {
+	return &SquadFields{squad: session.Blackboard()}
+}
+
+// NewSquadMethods resolves the blackboard method group for one leaf invocation.
+func NewSquadMethods(_ *bt.LuaSession[Squad, *World]) *SquadMethods {
+	return &SquadMethods{}
+}
+
 // NewFields resolves the field group for one leaf invocation.
-func NewFields(session *bt.LuaSession[bt.Empty, *World]) *Fields {
+func NewFields(session *bt.LuaSession[Squad, *World]) *Fields {
 	return &Fields{world: session.Env()}
 }
 
 // NewQueries resolves the query group for one leaf invocation.
-func NewQueries(session *bt.LuaSession[bt.Empty, *World]) *Queries {
+func NewQueries(session *bt.LuaSession[Squad, *World]) *Queries {
 	return &Queries{world: session.Env()}
 }
 
 // NewActions resolves the action group for one leaf invocation.
-func NewActions(_ *bt.LuaSession[bt.Empty, *World]) *Actions {
+func NewActions(_ *bt.LuaSession[Squad, *World]) *Actions {
 	return &Actions{}
 }

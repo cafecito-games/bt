@@ -19,15 +19,28 @@ const markerPackagePath = "github.com/cafecito-games/bt/pkg/bt"
 // budgetTypeName is the quota charging handle a generated member may receive.
 const budgetTypeName = "Budget"
 
+// blackboardWriterTypeName is the handle that reads and updates the host
+// blackboard, and that marks a blackboard method as mutating.
+const blackboardWriterTypeName = "BlackboardWriter"
+
 // intentsTypeName is the staging handle a generated action method receives.
 // Mutating the host environment directly would escape the engine's commit
 // semantics, so an action stages through this instead.
 const intentsTypeName = "Intents"
 
 var markerKinds = map[string]Kind{
-	"FieldGroup":  KindField,
-	"QueryGroup":  KindQuery,
-	"ActionGroup": KindAction,
+	"FieldGroup":            KindField,
+	"QueryGroup":            KindQuery,
+	"ActionGroup":           KindAction,
+	"BlackboardFieldGroup":  KindBlackboardField,
+	"BlackboardMethodGroup": KindBlackboardMethod,
+}
+
+// fieldLikeKinds are read without a host call, so they can take no generated
+// handle and no parameters.
+var fieldLikeKinds = map[Kind]bool{
+	KindField:           true,
+	KindBlackboardField: true,
 }
 
 // scalarAPITypes maps Go basic types onto the bt API type vocabulary.
@@ -70,9 +83,6 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 		return nil, fmt.Errorf("bt codegen: expected exactly one package in %s, found %d", patternDir, len(loaded))
 	}
 	pkg := loaded[0]
-	if err := firstForeignError(pkg, ignorePath); err != nil {
-		return nil, err
-	}
 
 	analyzer := &analyzer{
 		pkg:         pkg,
@@ -82,10 +92,16 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 		recordSeen:  map[string]bool{},
 		enumSeen:    map[string]bool{},
 
-		methodEnvTypes: map[string]types.Type{},
-		imports:        map[string]struct{}{},
+		methodEnvTypes:        map[string]types.Type{},
+		methodBlackboardTypes: map[string]types.Type{},
+		imports:               map[string]struct{}{},
 	}
 	if err := analyzer.run(); err != nil {
+		return nil, err
+	}
+	// Checked after analysis: whether an error matters depends on what this run
+	// is about to declare.
+	if err := firstForeignError(pkg, ignorePath, pendingSymbols(analyzer.surface)); err != nil {
 		return nil, err
 	}
 	for path := range analyzer.imports {
@@ -97,7 +113,14 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 
 // firstForeignError reports the first package error that did not originate in
 // the generator's own output file.
-func firstForeignError(pkg *packages.Package, ignorePath string) error {
+// firstForeignError reports the first type error that is genuinely the host's.
+//
+// Two kinds are expected while regenerating and are ignored. Errors inside the
+// generator's own output are stale by definition, since it is about to be
+// rewritten. Errors elsewhere that report a symbol this run will define are the
+// bootstrap case: a host wires up RegisterQueries before the file declaring it
+// exists, and refusing that would make the first generation impossible.
+func firstForeignError(pkg *packages.Package, ignorePath string, pending map[string]bool) error {
 	resolvedIgnore := ""
 	if ignorePath != "" {
 		if absolute, err := filepath.Abs(ignorePath); err == nil {
@@ -111,9 +134,52 @@ func firstForeignError(pkg *packages.Package, ignorePath string) error {
 				continue
 			}
 		}
+		if name, isUndefined := undefinedSymbol(packageError.Msg); isUndefined && pending[name] {
+			continue
+		}
 		return fmt.Errorf("bt codegen: package %s has errors: %v", pkg.Name, packageError)
 	}
 	return nil
+}
+
+// undefinedSymbol reads the name out of the compiler's undefined-identifier
+// message, which is the only error shape the bootstrap case produces.
+func undefinedSymbol(message string) (string, bool) {
+	name, found := strings.CutPrefix(message, "undefined: ")
+	if !found {
+		return "", false
+	}
+	// A qualified or dotted name is someone else's problem, not a symbol of
+	// ours: every name this generator declares is a bare package-scope one.
+	if strings.ContainsAny(name, ". ") {
+		return "", false
+	}
+	return name, true
+}
+
+// pendingSymbols names every package-scope symbol Emit will declare for a
+// surface, so a reference to one that does not exist yet is not an error.
+func pendingSymbols(surface *Surface) map[string]bool {
+	pending := map[string]bool{
+		"RegisterSurfaceEnums": true,
+		"luaOptional":          true,
+		"luaList":              true,
+	}
+	for _, group := range surface.Groups {
+		pending["Register"+group.GoName] = true
+	}
+	for _, record := range surface.Records {
+		pending[lowerFirstRune(record.GoName)+"Fields"] = true
+	}
+	return pending
+}
+
+// lowerFirstRune mirrors the emitter's helper-naming convention.
+func lowerFirstRune(name string) string {
+	if name == "" {
+		return name
+	}
+	return strings.ToLower(name[:1]) + name[1:]
 }
 
 type analyzer struct {
@@ -126,6 +192,8 @@ type analyzer struct {
 	// methodEnvTypes records the environment each staging method pins, keyed by
 	// "<Group>.<Method>", so a group can reject methods that disagree.
 	methodEnvTypes map[string]types.Type
+	// methodBlackboardTypes records the blackboard each writing method pins.
+	methodBlackboardTypes map[string]types.Type
 	// imports collects package paths the generated file needs.
 	imports map[string]struct{}
 }
@@ -229,12 +297,18 @@ func (a *analyzer) embeddingError(typeName, embedded string) error {
 // intentsEnvType reports the host environment type argument of a bt.Intents
 // parameter, or false when parameter is something else.
 func (a *analyzer) intentsEnvType(parameter types.Type) (types.Type, bool) {
+	return a.handleTypeArgument(parameter, intentsTypeName)
+}
+
+// handleTypeArgument reports the single type argument of a generic bt handle
+// named handleName, or false when parameter is something else.
+func (a *analyzer) handleTypeArgument(parameter types.Type, handleName string) (types.Type, bool) {
 	named, isNamed := parameter.(*types.Named)
 	if !isNamed {
 		return nil, false
 	}
 	object := named.Obj()
-	if object.Pkg() == nil || object.Pkg().Path() != markerPackagePath || object.Name() != intentsTypeName {
+	if object.Pkg() == nil || object.Pkg().Path() != markerPackagePath || object.Name() != handleName {
 		return nil, false
 	}
 	arguments := named.TypeArgs()
@@ -249,6 +323,9 @@ func (a *analyzer) intentsEnvType(parameter types.Type) (types.Type, bool) {
 func (a *analyzer) injectionFor(parameter types.Type) (Injection, types.Type) {
 	if envType, isIntents := a.intentsEnvType(parameter); isIntents {
 		return InjectIntents, envType
+	}
+	if blackboardType, isWriter := a.handleTypeArgument(parameter, blackboardWriterTypeName); isWriter {
+		return InjectBlackboard, blackboardType
 	}
 	named, isNamed := parameter.(*types.Named)
 	if !isNamed {
@@ -305,7 +382,7 @@ func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
 
 	luaNames := map[string]string{}
-	var envType types.Type
+	var envType, blackboardType types.Type
 	for _, item := range entries {
 		member, err := a.analyzeMethod(typeName, kind, item.method)
 		if err != nil {
@@ -321,6 +398,16 @@ func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 			}
 			envType = staged
 		}
+		if member.Mutates {
+			written := a.methodBlackboardTypes[typeName+"."+member.GoName]
+			if blackboardType != nil && !types.Identical(blackboardType, written) {
+				return nil, fmt.Errorf(
+					"bt codegen: %s writes both %s and %s; one group serves one host blackboard",
+					typeName, a.goTypeSource(blackboardType), a.goTypeSource(written),
+				)
+			}
+			blackboardType = written
+		}
 		if existing, clash := luaNames[member.LuaName]; clash {
 			return nil, fmt.Errorf(
 				"bt codegen: %s.%s and %s.%s both map to Lua name %q",
@@ -332,31 +419,46 @@ func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 	}
 	if envType != nil {
 		group.EnvGoName = a.goTypeSource(envType)
-		if err := a.refuseEnvField(typeName, named, envType); err != nil {
+		if err := a.refuseDirectField(typeName, named, envType, "host environment",
+			"mutate it without staging, and that change would survive both a failure return and a fault",
+			"bt.Intents"); err != nil {
+			return nil, err
+		}
+	}
+	if blackboardType != nil {
+		group.BlackboardGoName = a.goTypeSource(blackboardType)
+		if err := a.refuseDirectField(typeName, named, types.NewPointer(blackboardType), "host blackboard",
+			"mutate it without marking it dirty, and the engine would drop the change",
+			"bt.BlackboardWriter"); err != nil {
 			return nil, err
 		}
 	}
 	return group, nil
 }
 
-// refuseEnvField rejects an action group that holds the host environment
-// directly. A method could then mutate it without staging, and that mutation
-// would survive both a Failure return and a fault, silently breaking the
-// rollback the engine guarantees.
-func (a *analyzer) refuseEnvField(typeName string, named *types.Named, envType types.Type) error {
+// refuseDirectField rejects a group that holds host state the generated handle
+// exists to mediate. Keeping it in a field leaves a route around the handle,
+// and Go cannot intercept the mutation that takes it.
+func (a *analyzer) refuseDirectField(
+	typeName string,
+	named *types.Named,
+	held types.Type,
+	label string,
+	consequence string,
+	handle string,
+) error {
 	structType, isStruct := named.Underlying().(*types.Struct)
 	if !isStruct {
 		return nil
 	}
 	for field := range structType.Fields() {
-		if !types.Identical(field.Type(), envType) {
+		if !types.Identical(field.Type(), held) {
 			continue
 		}
 		return fmt.Errorf(
-			"bt codegen: action group %s holds the host environment in field %q; a method could then "+
-				"mutate it without staging, and that change would survive both a failure return and a "+
-				"fault. Drop the field and mutate through the bt.Intents parameter instead",
-			typeName, field.Name(),
+			"bt codegen: group %s holds the %s in field %q; a method could then %s. Drop the field and "+
+				"go through the %s parameter instead",
+			typeName, label, field.Name(), consequence, handle,
 		)
 	}
 	return nil
@@ -410,19 +512,30 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 				member.Stages = true
 				a.methodEnvTypes[typeName+"."+method.Name()] = envType
 			}
-			if injection == InjectBudget && kind == KindField {
+			if injection == InjectBudget && fieldLikeKinds[kind] {
 				return nil, fmt.Errorf(
-					"bt codegen: field %s takes bt.Budget, but a field is resolved without a host call "+
-						"and cannot charge; move it to a QueryGroup",
-					docKey,
+					"bt codegen: %s %s takes bt.Budget, but it is resolved without a host call and "+
+						"cannot charge; move it to a group whose members are called",
+					kind, docKey,
 				)
 			}
-			if injection == InjectContext && kind == KindField {
+			if injection == InjectContext && fieldLikeKinds[kind] {
 				return nil, fmt.Errorf(
-					"bt codegen: field %s takes a context.Context, but a field is resolved without a host "+
-						"call and has none; move it to a QueryGroup",
-					docKey,
+					"bt codegen: %s %s takes a context.Context, but it is resolved without a host call "+
+						"and has none; move it to a group whose members are called",
+					kind, docKey,
 				)
+			}
+			if injection == InjectBlackboard {
+				if kind != KindBlackboardMethod {
+					return nil, fmt.Errorf(
+						"bt codegen: %s %s takes bt.BlackboardWriter, but only a blackboard method may "+
+							"write the host blackboard; move it to a BlackboardMethodGroup",
+						kind, docKey,
+					)
+				}
+				member.Mutates = true
+				a.methodBlackboardTypes[typeName+"."+method.Name()] = envType
 			}
 			if seen[injection] {
 				return nil, fmt.Errorf("bt codegen: %s takes the %s handle twice", docKey, injection)
@@ -448,13 +561,13 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 		})
 	}
 
-	if kind == KindField {
+	if fieldLikeKinds[kind] {
 		for _, parameter := range member.Params {
 			if parameter.Inject == InjectNone {
 				return nil, fmt.Errorf(
-					"bt codegen: field group method %s takes parameters; fields are read without a call, "+
-						"so move it to a QueryGroup",
-					docKey,
+					"bt codegen: %s %s takes parameters, but it is read without a call; move it to a "+
+						"group whose members are called",
+					kind, docKey,
 				)
 			}
 		}
@@ -478,11 +591,11 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 				docKey, results.At(1).Type().String(),
 			)
 		}
-		if kind == KindField {
+		if fieldLikeKinds[kind] {
 			return nil, fmt.Errorf(
-				"bt codegen: field %s returns an error, but a field is read without a call and has no "+
-					"way to report one; move it to a QueryGroup",
-				docKey,
+				"bt codegen: %s %s returns an error, but it is read without a call and has no way to "+
+					"report one; move it to a group whose members are called",
+				kind, docKey,
 			)
 		}
 		member.ReturnsError = true

@@ -15,6 +15,10 @@ const (
 	KindQuery Kind = "query"
 	// KindAction exposes methods as charged mutating ctx.<name>(...) calls.
 	KindAction Kind = "action"
+	// KindBlackboardField exposes methods as ctx.blackboard.<name> values.
+	KindBlackboardField Kind = "blackboard field"
+	// KindBlackboardMethod exposes methods as ctx.blackboard.<name>(...) calls.
+	KindBlackboardMethod Kind = "blackboard method"
 )
 
 // Group is one marked host struct and the surface members declared on it.
@@ -28,6 +32,9 @@ type Group struct {
 	// group to, written as Go source. Empty when the group stages nothing, in
 	// which case registration stays generic over the environment.
 	EnvGoName string
+	// BlackboardGoName is the host blackboard type a bt.BlackboardWriter
+	// parameter pins the group to. Empty when no method writes the blackboard.
+	BlackboardGoName string
 }
 
 // Member is one exported method projected onto the Lua surface.
@@ -43,6 +50,9 @@ type Member struct {
 	// Stages is set when the method takes a bt.Intents parameter, which an
 	// action must and nothing else may.
 	Stages bool
+	// Mutates is set when the method takes a bt.BlackboardWriter parameter,
+	// which registers a blackboard method as mutating.
+	Mutates bool
 }
 
 // Injection names a parameter the generator supplies rather than decoding from
@@ -58,6 +68,8 @@ const (
 	InjectIntents Injection = "intents"
 	// InjectBudget supplies the quota charging handle.
 	InjectBudget Injection = "budget"
+	// InjectBlackboard supplies the host blackboard read/update handle.
+	InjectBlackboard Injection = "blackboard"
 )
 
 // Param is one method parameter.

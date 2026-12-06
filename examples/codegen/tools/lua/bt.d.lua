@@ -10,10 +10,10 @@
 ---@field clear fun(key: string): boolean Stages clearing key in tree-shared script memory; returns false on an undeclared key.
 
 ---@class BT.Blackboard
+---@field leader_ref string LeaderRef is the entity the squad is currently rallying to.
 ---@field custom BT.BlackboardCustom Tree-shared host-owned typed memory declared by the tree's shared_blackboard_keys.
----@field get fun(key: string): boolean | integer | number | string | nil Reads the staged or committed value of key in tree-shared script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.
----@field set fun(key: string, value: boolean | integer | number | string | nil): boolean Stages a validated write into tree-shared script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.
----@field clear fun(key: string): boolean Stages clearing key in tree-shared script memory; returns false on an undeclared key.
+---@field raise_alert fun(): integer RaiseAlert records that the acting entity saw something worth sharing, and reports the squad's alert count including this one.
+---@field read fun(): table Returns a fresh frozen table of every host blackboard field, reflecting writes staged earlier in this invocation.
 
 ---@class BT.State
 ---@field get fun(key: string): boolean | integer | number | string | nil Reads the staged or committed value of key in this node instance's private script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.

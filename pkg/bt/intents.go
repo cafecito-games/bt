@@ -69,3 +69,48 @@ func (budget Budget) ChargeMemory(bytes uint64) {
 func CallBudget(call *HostCall) Budget {
 	return Budget{call: call}
 }
+
+// BlackboardWriter reads and updates the host blackboard struct from a Lua
+// leaf. Updating it through this handle is what marks the blackboard dirty, so
+// the change commits when the leaf returns cleanly and rolls back on a fault.
+// Mutating a *B held some other way leaves the engine unaware, and the change
+// is silently dropped.
+//
+// A generated blackboard method receives one as a parameter, and taking one is
+// what registers the method as mutating. The zero value does nothing.
+type BlackboardWriter[B any] struct {
+	blackboard *B
+	markDirty  func()
+}
+
+// Read passes the staged blackboard to inspect.
+func (writer BlackboardWriter[B]) Read(inspect func(blackboard *B)) {
+	if writer.blackboard == nil || inspect == nil {
+		return
+	}
+	inspect(writer.blackboard)
+}
+
+// Update applies a change to the staged blackboard and marks it dirty, so the
+// change commits when the leaf returns cleanly.
+func (writer BlackboardWriter[B]) Update(apply func(blackboard *B)) {
+	if writer.blackboard == nil || apply == nil {
+		return
+	}
+	apply(writer.blackboard)
+	if writer.markDirty != nil {
+		writer.markDirty()
+	}
+}
+
+// SessionBlackboardWriter returns the blackboard handle for session. Generated
+// blackboard registration passes the result to each mutating method.
+func SessionBlackboardWriter[B, E any](session *LuaSession[B, E]) BlackboardWriter[B] {
+	if session == nil {
+		return BlackboardWriter[B]{}
+	}
+	return BlackboardWriter[B]{
+		blackboard: session.Blackboard(),
+		markDirty:  session.MarkBlackboardDirty,
+	}
+}

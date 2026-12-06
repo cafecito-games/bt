@@ -202,3 +202,27 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			return luaList(result, func(item Observed) luascript.Value { return (&item).luaValue() }), nil
 		})
 }
+
+// RegisterSquadFields wires every SquadFields member onto bridge. resolve supplies the
+// group for one leaf invocation, so per-tick state stays with the session.
+func RegisterSquadFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *SquadFields) {
+	bridge.BlackboardField("leader_ref", bt.LuaFieldDoc{Name: "leader_ref", Type: "string", Nullable: false, Description: "LeaderRef is the entity the squad is currently rallying to."}, luascript.String(""),
+		func(session *bt.LuaSession[B, E]) luascript.Value {
+			result := resolve(session).LeaderRef()
+			return luascript.String(string(result))
+		})
+}
+
+// RegisterSquadMethods wires every SquadMethods member onto bridge. resolve supplies the
+// group for one leaf invocation, so per-tick state stays with the session.
+func RegisterSquadMethods[E any](bridge *bt.LuaBridge[Squad, E], resolve func(*bt.LuaSession[Squad, E]) *SquadMethods) {
+	bridge.BlackboardMethod("raise_alert", true, bt.LuaFunctionDoc{
+		Name:        "blackboard.raise_alert",
+		Returns:     "int32",
+		Description: "RaiseAlert records that the acting entity saw something worth sharing, and reports the squad's alert count including this one.",
+	}, luascript.Int(0),
+		func(session *bt.LuaSession[Squad, E], call *bt.HostCall) (luascript.Value, error) {
+			result := resolve(session).RaiseAlert(bt.SessionBlackboardWriter(session))
+			return luascript.Int(int64(result)), nil
+		})
+}

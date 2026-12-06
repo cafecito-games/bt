@@ -27,6 +27,9 @@ var guardLeaf []byte
 //go:embed lua/scout.lua
 var scoutLeaf []byte
 
+//go:embed lua/rally.lua
+var rallyLeaf []byte
+
 // updateGolden rewrites the committed editor definitions instead of asserting
 // them, matching the convention in pkg/bt. `go generate ./examples/codegen`
 // runs this test with the flag set.
@@ -74,10 +77,10 @@ func TestGeneratedSurfaceDrivesALuaLeaf(t *testing.T) {
 	root := treeSet.MustBuild("guard", bt.Empty{})
 	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
 	require.NoError(t, err)
-	blackboard := &bt.Blackboard[bt.Empty]{}
+	blackboard := &bt.Blackboard[codegen.Squad]{}
 
 	tick := func(world *codegen.World) bt.Status {
-		return root.Tick(&bt.Tick[bt.Empty, *codegen.World]{
+		return root.Tick(&bt.Tick[codegen.Squad, *codegen.World]{
 			Number: 1, Blackboard: blackboard, Env: world, Lua: runtime,
 		})
 	}
@@ -185,8 +188,8 @@ func TestStagedActionsHonorCommitSemantics(t *testing.T) {
 		{"act-then-succeed", []string{"flee"}, "a succeeding leaf commits its staged intents"},
 	} {
 		world := &codegen.World{SelfHP: 100}
-		treeSet.MustBuild(testCase.tree, bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
-			Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: world, Lua: runtime,
+		treeSet.MustBuild(testCase.tree, bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+			Number: 1, Blackboard: &bt.Blackboard[codegen.Squad]{}, Env: world, Lua: runtime,
 		})
 		assert.Equal(t, testCase.expected, world.Actions, testCase.reason)
 	}
@@ -223,8 +226,8 @@ func TestGeneratedSurfaceProjectsListsAndOptionals(t *testing.T) {
 	require.NoError(t, err)
 
 	tick := func(world *codegen.World) bt.Status {
-		return root.Tick(&bt.Tick[bt.Empty, *codegen.World]{
-			Number: 7, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: world, Lua: runtime,
+		return root.Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+			Number: 7, Blackboard: &bt.Blackboard[codegen.Squad]{}, Env: world, Lua: runtime,
 		})
 	}
 
@@ -268,8 +271,8 @@ func TestGeneratedHostErrorFaultsTheLeaf(t *testing.T) {
 	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
 	require.NoError(t, err)
 
-	status := treeSet.MustBuild("ask", bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
-		Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: &codegen.World{}, Lua: runtime,
+	status := treeSet.MustBuild("ask", bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[codegen.Squad]{}, Env: &codegen.World{}, Lua: runtime,
 	})
 	assert.Equal(t, bt.Failure, status, "a host error faults the leaf instead of returning a value")
 }
@@ -297,14 +300,64 @@ func TestGeneratedBudgetChargesTheLeaf(t *testing.T) {
 
 	// Eight entities charge 16,000 units, over the 10,000 per-call ceiling.
 	crowded := make([]codegen.Observed, 8)
-	status := treeSet.MustBuild("sweep", bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
-		Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: &codegen.World{Visible: crowded}, Lua: runtime,
+	status := treeSet.MustBuild("sweep", bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[codegen.Squad]{}, Env: &codegen.World{Visible: crowded}, Lua: runtime,
 	})
 	assert.Equal(t, bt.Failure, status, "charged work should exhaust the budget and fault the leaf")
 
 	// The same leaf against an empty world charges nothing and completes.
-	status = treeSet.MustBuild("sweep", bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
-		Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: &codegen.World{}, Lua: runtime,
+	status = treeSet.MustBuild("sweep", bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[codegen.Squad]{}, Env: &codegen.World{}, Lua: runtime,
 	})
 	assert.Equal(t, bt.Success, status, "an uncharged sweep stays within budget")
+}
+
+// TestGeneratedBlackboardSurfaceCommits covers the host blackboard: a field
+// group reads it, and a method group writes it through the handle that marks
+// it dirty. Without that marking the write would be silently dropped.
+func TestGeneratedBlackboardSurfaceCommits(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"rally.json": []byte(`{"schema_version":1,"name":"rally","root":{"type":"lua:rally"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type:       "lua:rally",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     rallyLeaf,
+			SourceName: "lua/rally.lua",
+		}}},
+	)
+	require.NoError(t, err)
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	// A blackboard write is not an intent: failure still commits it, and only
+	// a fault rolls it back. The leaf below fails after writing.
+	blackboard := &bt.Blackboard[codegen.Squad]{}
+	root := treeSet.MustBuild("rally", bt.Empty{})
+	status := root.Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: blackboard, Env: &codegen.World{}, Lua: runtime,
+	})
+	assert.Equal(t, bt.Failure, status)
+	assert.Equal(t, int32(1), blackboard.Data.Alerts,
+		"failure commits blackboard writes and discards only staged intents")
+
+	// With a leader the write commits, and the next tick sees it.
+	blackboard = &bt.Blackboard[codegen.Squad]{Data: codegen.Squad{LeaderRef: "e9"}}
+	root = treeSet.MustBuild("rally", bt.Empty{})
+	status = root.Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: blackboard, Env: &codegen.World{}, Lua: runtime,
+	})
+	assert.Equal(t, bt.Running, status, "the first alert keeps the leaf running")
+	assert.Equal(t, int32(1), blackboard.Data.Alerts, "the staged write committed")
+
+	status = root.Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 2, Blackboard: blackboard, Env: &codegen.World{}, Lua: runtime,
+	})
+	assert.Equal(t, bt.Success, status, "the second tick sees the committed count")
+	assert.Equal(t, int32(2), blackboard.Data.Alerts)
 }

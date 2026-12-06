@@ -83,3 +83,23 @@ func TestAnalyzeRejectsChargingFromAField(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot charge")
 }
+
+func TestAnalyzeRejectsBlackboardGroupHoldingTheBlackboard(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/bbdirect", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "holds the host blackboard")
+	assert.Contains(t, err.Error(), "without marking it dirty")
+}
+
+func TestAnalyzeToleratesReferencesToPendingGeneratedSymbols(t *testing.T) {
+	t.Parallel()
+
+	// A host wires up RegisterQueries before the generated file declaring it
+	// exists. Refusing that would make the first generation impossible.
+	surface, err := Analyze("testdata/bootstrap", "", true)
+	require.NoError(t, err)
+	require.Len(t, surface.Groups, 1)
+	assert.Equal(t, "Queries", surface.Groups[0].GoName)
+}

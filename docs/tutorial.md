@@ -63,6 +63,8 @@ func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
 | `bt.FieldGroup` | lazily resolved read-only values | `ctx.self_hp` |
 | `bt.QueryGroup` | charged read-only functions | `ctx.observe()` |
 | `bt.ActionGroup` | charged mutating actions | `ctx.flee()` |
+| `bt.BlackboardFieldGroup` | host blackboard values | `ctx.blackboard.leader_ref` |
+| `bt.BlackboardMethodGroup` | host blackboard calls | `ctx.blackboard.raise_alert()` |
 
 Field groups take no parameters — a field is read without a call. Put anything
 with arguments in a query or action group.
@@ -116,8 +118,9 @@ the Lua signature, and all must come before the parameters a leaf passes:
 | Handle | For | Available on |
 |---|---|---|
 | `bt.Intents[E]` | staging host mutations | actions (required) |
-| `bt.Budget` | charging the leaf's quotas | queries, actions |
-| `context.Context` | cancellation | queries, actions |
+| `bt.BlackboardWriter[B]` | updating the host blackboard | blackboard methods |
+| `bt.Budget` | charging the leaf's quotas | queries, actions, blackboard methods |
+| `context.Context` | cancellation | queries, actions, blackboard methods |
 
 Charge when a method does materially more work than a field read. The bridge
 charges a fixed cost per host call, so without this a leaf can call something
@@ -134,6 +137,40 @@ func (q *Queries) Scan(budget bt.Budget) int32 {
 Exhausting a budget faults the leaf, which rolls back everything it staged.
 A field is resolved without a host call, so it can take neither handle and the
 generator says so.
+
+### The host blackboard
+
+Blackboard groups land under `ctx.blackboard` instead of on `ctx` directly. A
+write has to mark the blackboard dirty or the engine drops it, so writing goes
+through `bt.BlackboardWriter[B]`, and taking that handle is what registers the
+method as mutating:
+
+```go
+// SquadMethods holds no *Squad: writing through the handle is what marks the
+// blackboard dirty.
+type SquadMethods struct {
+	bt.BlackboardMethodGroup
+}
+
+// RaiseAlert records that the acting entity saw something worth sharing.
+func (m *SquadMethods) RaiseAlert(board bt.BlackboardWriter[Squad]) int32 {
+	var total int32
+	board.Update(func(squad *Squad) {
+		squad.Alerts++
+		total = squad.Alerts
+	})
+	return total
+}
+```
+
+Worth knowing, because it differs from actions: a blackboard write is **not**
+an intent. Failure commits it and only a fault rolls it back, while a staged
+intent is discarded on failure too. `bt describe --json` prints the full
+`commit_semantics` table.
+
+A read-only blackboard group can hold `*B` from its resolver, as
+`SquadFields` does. A group that writes cannot, since that would leave a route
+that never marks dirty.
 
 Structs you return become records with their own editor class, and their field
 comments become field documentation:
@@ -458,6 +495,8 @@ surface that disagrees with its own documentation.
 | One action group staging against two environments | A group serves one host environment |
 | A generated handle after a Lua parameter | The Lua signature would depend on where the handle sits |
 | `bt.Budget` or `context.Context` on a field | A field is resolved without a host call, so it has neither |
+| A blackboard group holding `*B` while writing it | It leaves a route that never marks the blackboard dirty |
+| `bt.BlackboardWriter` outside a blackboard method group | Only a blackboard method writes the host blackboard |
 
 ## Current limits
 

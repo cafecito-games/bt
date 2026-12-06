@@ -37,9 +37,24 @@ var decoders = map[string]string{
 // injectedArguments are the expressions generated code passes for each handle
 // the generator supplies.
 var injectedArguments = map[Injection]string{
-	InjectContext: "call.Context()",
-	InjectIntents: "bt.SessionIntents(session)",
-	InjectBudget:  "bt.CallBudget(call)",
+	InjectContext:    "call.Context()",
+	InjectIntents:    "bt.SessionIntents(session)",
+	InjectBudget:     "bt.CallBudget(call)",
+	InjectBlackboard: "bt.SessionBlackboardWriter(session)",
+}
+
+// groupTypeParameters returns the blackboard and environment types to write in
+// a group's generated signatures. A handle that names one pins it; the rest
+// stay type parameters.
+func groupTypeParameters(group Group) (blackboard string, environment string) {
+	blackboard, environment = "B", "E"
+	if group.BlackboardGoName != "" {
+		blackboard = group.BlackboardGoName
+	}
+	if group.EnvGoName != "" {
+		environment = group.EnvGoName
+	}
+	return blackboard, environment
 }
 
 // luaVisibleParams returns the parameters a leaf actually passes, dropping the
@@ -169,14 +184,19 @@ func emitGroup(buffer *bytes.Buffer, group Group, helpers map[string]bool) error
 	registrar := "Register" + group.GoName
 	fmt.Fprintf(buffer, "// %s wires every %s member onto bridge. resolve supplies the\n", registrar, group.GoName)
 	fmt.Fprintf(buffer, "// group for one leaf invocation, so per-tick state stays with the session.\n")
-	if group.EnvGoName != "" {
+	blackboard, environment := groupTypeParameters(group)
+	parameters := "[B, E any]"
+	switch {
+	case group.EnvGoName != "" && group.BlackboardGoName != "":
+		parameters = ""
+	case group.EnvGoName != "":
 		// Staging pins the environment, so only the blackboard stays generic.
-		fmt.Fprintf(buffer, "func %s[B any](bridge *bt.LuaBridge[B, %s], resolve func(*bt.LuaSession[B, %s]) *%s) {\n",
-			registrar, group.EnvGoName, group.EnvGoName, group.GoName)
-	} else {
-		fmt.Fprintf(buffer, "func %s[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *%s) {\n",
-			registrar, group.GoName)
+		parameters = "[B any]"
+	case group.BlackboardGoName != "":
+		parameters = "[E any]"
 	}
+	fmt.Fprintf(buffer, "func %s%s(bridge *bt.LuaBridge[%s, %s], resolve func(*bt.LuaSession[%s, %s]) *%s) {\n",
+		registrar, parameters, blackboard, environment, blackboard, environment, group.GoName)
 
 	for _, member := range group.Members {
 		if err := emitMember(buffer, group, member, helpers); err != nil {
@@ -192,16 +212,17 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 	if err != nil {
 		return fmt.Errorf("%s.%s: %w", group.GoName, member.GoName, err)
 	}
-	environment := "E"
-	if group.EnvGoName != "" {
-		environment = group.EnvGoName
-	}
+	blackboard, environment := groupTypeParameters(group)
 
 	switch group.Kind {
-	case KindField:
-		fmt.Fprintf(buffer, "\tbridge.Field(%q, bt.LuaFieldDoc{Name: %q, Type: %q, Nullable: %t, Description: %q}, %s,\n",
-			member.LuaName, member.LuaName, member.Return.Type.API, member.Return.Type.Nullable, member.Description, probe)
-		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[B, %s]) luascript.Value {\n", environment)
+	case KindField, KindBlackboardField:
+		register := "Field"
+		if group.Kind == KindBlackboardField {
+			register = "BlackboardField"
+		}
+		fmt.Fprintf(buffer, "\tbridge.%s(%q, bt.LuaFieldDoc{Name: %q, Type: %q, Nullable: %t, Description: %q}, %s,\n",
+			register, member.LuaName, member.LuaName, member.Return.Type.API, member.Return.Type.Nullable, member.Description, probe)
+		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[%s, %s]) luascript.Value {\n", blackboard, environment)
 		call := fmt.Sprintf("resolve(session).%s()", member.GoName)
 		expression, boxErr := boxExpression(member.Return.Type, "result", helpers)
 		if boxErr != nil {
@@ -210,15 +231,28 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 		fmt.Fprintf(buffer, "\t\t\tresult := %s\n\t\t\treturn %s\n\t\t})\n", call, expression)
 		return nil
 
-	case KindQuery, KindAction:
+	case KindQuery, KindAction, KindBlackboardMethod:
 		docType := "bt.LuaFunctionDoc"
 		register := "Query"
-		if group.Kind == KindAction {
+		switch group.Kind {
+		case KindAction:
 			docType = "bt.LuaActionDoc"
 			register = "Action"
+		case KindBlackboardMethod:
+			register = "BlackboardMethod"
 		}
-		fmt.Fprintf(buffer, "\tbridge.%s(%q, %s{\n", register, member.LuaName, docType)
-		fmt.Fprintf(buffer, "\t\tName: %q,\n", member.LuaName)
+		if group.Kind == KindBlackboardMethod {
+			// Taking the writer handle is what declares a method mutating.
+			fmt.Fprintf(buffer, "\tbridge.%s(%q, %t, %s{\n", register, member.LuaName, member.Mutates, docType)
+		} else {
+			fmt.Fprintf(buffer, "\tbridge.%s(%q, %s{\n", register, member.LuaName, docType)
+		}
+		documentedName := member.LuaName
+		if group.Kind == KindBlackboardMethod {
+			// Queries are a flat list, so a blackboard method carries its path.
+			documentedName = "blackboard." + member.LuaName
+		}
+		fmt.Fprintf(buffer, "\t\tName: %q,\n", documentedName)
 		if luaParams := luaVisibleParams(member); len(luaParams) > 0 {
 			fmt.Fprintf(buffer, "\t\tParameters: []bt.LuaFunctionParamDoc{\n")
 			for _, parameter := range luaParams {
@@ -232,7 +266,7 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 			fmt.Fprintf(buffer, "\t\tReturnFields: %sFields(),\n", lowerFirst(member.Return.Type.Record))
 		}
 		fmt.Fprintf(buffer, "\t\tDescription: %q,\n\t}, %s,\n", member.Description, probe)
-		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[B, %s], call *bt.HostCall) (luascript.Value, error) {\n", environment)
+		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[%s, %s], call *bt.HostCall) (luascript.Value, error) {\n", blackboard, environment)
 
 		arguments := make([]string, 0, len(member.Params))
 		luaIndex := 0

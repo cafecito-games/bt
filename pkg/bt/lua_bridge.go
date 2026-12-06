@@ -793,6 +793,15 @@ func (bridge *LuaBridge[B, E]) BlackboardMethod(
 	if _, reserved := reservedBlackboardFieldNames[name]; reserved {
 		panic(fmt.Sprintf("bt: LuaBridge.BlackboardMethod name %q is reserved", name))
 	}
+	// A blackboard method is called as ctx.blackboard.<name>, so its documented
+	// name must say so. Left empty it is filled in; spelled differently it
+	// would document a path that does not exist.
+	if doc.Name != "" && doc.Name != "blackboard."+name {
+		panic(fmt.Sprintf(
+			"bt: LuaBridge.BlackboardMethod %q has documented name %q; use %q or leave it empty",
+			name, doc.Name, "blackboard."+name,
+		))
+	}
 	bridge.blackboardMethods[name] = luaBlackboardMethodBinding[B, E]{
 		doc:     doc,
 		mutates: mutates,
