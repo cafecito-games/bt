@@ -1,0 +1,1 @@
+{ "type": "lua:patrol", "api_version": 1, "source_file": "patrol.lua", "state_keys": [ { "name": "steps", "type": "int32", "default": 0 } ] }

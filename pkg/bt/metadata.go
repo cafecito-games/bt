@@ -36,27 +36,37 @@ type LuaFieldDoc struct {
 
 // LuaFunctionParamDoc documents one positional parameter of a Lua host callback.
 type LuaFunctionParamDoc struct {
-	Name        string `json:"name"`
-	Type        string `json:"type"`
-	Optional    bool   `json:"optional,omitempty"`
-	Description string `json:"description,omitempty"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Optional bool   `json:"optional,omitempty"`
+	Nullable bool   `json:"nullable,omitempty"`
+	// Fields documents the members of a table-typed parameter, so editors can
+	// type the argument's shape instead of accepting any table.
+	Fields      []LuaFieldDoc `json:"fields,omitempty"`
+	Description string        `json:"description,omitempty"`
 }
 
 // LuaFunctionDoc documents one charged, bounded host query or memory method.
+// A dotted Name such as "blackboard.custom.get" nests the method under the
+// context field of that path.
 type LuaFunctionDoc struct {
-	Name        string                `json:"name"`
-	Parameters  []LuaFunctionParamDoc `json:"parameters,omitempty"`
-	Returns     string                `json:"returns"`
-	Description string                `json:"description,omitempty"`
+	Name       string                `json:"name"`
+	Parameters []LuaFunctionParamDoc `json:"parameters,omitempty"`
+	Returns    string                `json:"returns"`
+	// ReturnFields documents the members of a table-typed return value.
+	ReturnFields []LuaFieldDoc `json:"return_fields,omitempty"`
+	Description  string        `json:"description,omitempty"`
 }
 
 // LuaActionDoc documents one charged, bounded mutating action on ctx.
 type LuaActionDoc struct {
-	Name        string                `json:"name"`
-	Channel     string                `json:"channel,omitempty"`
-	Parameters  []LuaFunctionParamDoc `json:"parameters,omitempty"`
-	Returns     string                `json:"returns"`
-	Description string                `json:"description,omitempty"`
+	Name       string                `json:"name"`
+	Channel    string                `json:"channel,omitempty"`
+	Parameters []LuaFunctionParamDoc `json:"parameters,omitempty"`
+	Returns    string                `json:"returns"`
+	// ReturnFields documents the members of a table-typed return value.
+	ReturnFields []LuaFieldDoc `json:"return_fields,omitempty"`
+	Description  string        `json:"description,omitempty"`
 }
 
 // MemoryValueTypeDoc documents one host-enforced typed memory value kind.
@@ -107,7 +117,6 @@ type LuaLeafAPISpec struct {
 	ParameterEnums    []EnumSpec            `json:"parameter_enums,omitempty"`
 	MemoryValueTypes  []MemoryValueTypeDoc  `json:"memory_value_types"`
 	ContextFields     []LuaFieldDoc         `json:"context_fields"`
-	BlackboardFields  []LuaFieldDoc         `json:"blackboard_fields,omitempty"`
 	Queries           []LuaFunctionDoc      `json:"queries,omitempty"`
 	Actions           []LuaActionDoc        `json:"actions,omitempty"`
 	CommitSemantics   LuaCommitSemanticsDoc `json:"commit_semantics"`
@@ -213,7 +222,35 @@ func (registry *Registry[B, E, P]) LuaLeafAPIMetadata() (LuaLeafAPISpec, error) 
 		contextFields = append(contextFields, doc)
 	}
 
-	blackboardFields := bridge.blackboardFieldDocs()
+	blackboardDescription := bridge.blackboardDescription
+	if blackboardDescription == "" {
+		blackboardDescription = "Host blackboard fields plus tree-shared host-owned typed script memory (custom)."
+	}
+	blackboardFields := append(
+		bridge.blackboardFieldDocs(),
+		LuaFieldDoc{
+			Name:        "custom",
+			Type:        "table",
+			Description: "Tree-shared host-owned typed memory declared by the tree's shared_blackboard_keys.",
+		},
+	)
+	contextFields = append(
+		contextFields,
+		LuaFieldDoc{
+			Name:        "blackboard",
+			Type:        "table",
+			Readonly:    true,
+			Description: blackboardDescription,
+			Fields:      blackboardFields,
+		},
+		LuaFieldDoc{
+			Name:        "state",
+			Type:        "table",
+			Readonly:    true,
+			Description: "Host-owned typed memory private to this node instance, declared by the leaf's state_keys.",
+		},
+	)
+
 	queries := bridge.queryDocs()
 	actions := bridge.actionDocs()
 
@@ -244,7 +281,6 @@ func (registry *Registry[B, E, P]) LuaLeafAPIMetadata() (LuaLeafAPISpec, error) 
 		ParameterEnums:    enums,
 		MemoryValueTypes:  memoryTypes,
 		ContextFields:     contextFields,
-		BlackboardFields:  blackboardFields,
 		Queries:           queries,
 		Actions:           actions,
 		CommitSemantics: LuaCommitSemanticsDoc{

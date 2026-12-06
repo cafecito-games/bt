@@ -1,0 +1,228 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+package bt_test
+
+import (
+	"flag"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cafecito-games/bt/pkg/bt"
+)
+
+var updateGolden = flag.Bool("update-golden", false, "rewrite testdata golden files")
+
+// luaDefinitionsFixture exercises every rendering rule: scalar mapping, union
+// deduplication, list<T>, nested records, list<table>, dotted method nesting,
+// a method shadowing a same-named field, optional and nullable parameters, a
+// table parameter with a declared shape, structured return fields, and
+// multi-line descriptions.
+func luaDefinitionsFixture() bt.LuaLeafAPISpec {
+	return bt.LuaLeafAPISpec{
+		APIVersion: 1,
+		ParameterEnums: []bt.EnumSpec{{
+			Name:   "buff_modifier_stat",
+			Values: []bt.EnumValue{{Value: "attack"}, {Value: "speed"}},
+		}},
+		ContextFields: []bt.LuaFieldDoc{
+			{Name: "tick", Type: "int64", Readonly: true, Description: "Current authoritative simulation tick."},
+			{Name: "distance", Type: "int32|nil", Nullable: true, Description: "Manhattan distance to the target."},
+			{Name: "eligible_slots", Type: "list<int32>", Description: "Viable slot indices."},
+			{
+				Name: "self",
+				Type: "table",
+				Description: `Frozen snapshot of
+				             the acting entity.`,
+				Fields: []bt.LuaFieldDoc{
+					{Name: "hp", Type: "int32", Description: "Current health points."},
+					{Name: "ratio", Type: "float32", Description: "Health ratio."},
+					{Name: "tally", Type: "int32|int64", Description: "Collapses onto one Lua type."},
+				},
+			},
+			{
+				Name:        "candidates",
+				Type:        "list<table>",
+				Description: "Visible candidates in deterministic order.",
+				Fields: []bt.LuaFieldDoc{
+					{Name: "ref", Type: "string", Description: "Opaque entity reference."},
+				},
+			},
+			{
+				Name:        "blackboard",
+				Type:        "table",
+				Description: "Host blackboard view.",
+				Fields: []bt.LuaFieldDoc{
+					{Name: "spawn_x", Type: "int32", Description: "Spawn anchor tile X."},
+					// read is shadowed by the blackboard.read query below.
+					{Name: "read", Type: "function() -> table", Description: "Shadowed by a method."},
+					{Name: "custom", Type: "table", Description: "Tree-shared typed memory."},
+				},
+			},
+			{Name: "state", Type: "table", Description: "Per-node-instance typed memory."},
+		},
+		Queries: []bt.LuaFunctionDoc{
+			{
+				Name:        "blackboard.read",
+				Returns:     "table",
+				Description: "Returns a fresh frozen snapshot.",
+			},
+			{
+				Name:        "blackboard.custom.get",
+				Parameters:  []bt.LuaFunctionParamDoc{{Name: "key", Type: "string", Description: "Declared key."}},
+				Returns:     "bool|int32|string|nil",
+				Description: "Reads tree-shared memory.",
+			},
+			{
+				Name:        "state.get",
+				Parameters:  []bt.LuaFunctionParamDoc{{Name: "key", Type: "string"}},
+				Returns:     "bool|int32|string|nil",
+				Description: "Reads per-node memory.",
+			},
+			{
+				Name:       "observe",
+				Parameters: []bt.LuaFunctionParamDoc{{Name: "ref", Type: "string", Description: "Entity reference."}},
+				Returns:    "table|nil",
+				ReturnFields: []bt.LuaFieldDoc{
+					{Name: "ref", Type: "string", Description: "Observed entity reference."},
+					{Name: "alive", Type: "bool", Description: "Whether the entity is alive."},
+				},
+				Description: "Observes a visible entity.",
+			},
+		},
+		Actions: []bt.LuaActionDoc{
+			{
+				Name:        "track_target",
+				Parameters:  []bt.LuaFunctionParamDoc{{Name: "grace_ticks", Type: "int32", Optional: true, Description: "Grace window."}},
+				Returns:     "bool",
+				Description: "Refreshes target tracking.",
+			},
+			{
+				Name: "cast_if",
+				Parameters: []bt.LuaFunctionParamDoc{
+					{Name: "slot", Type: "int32", Description: "Loadout slot index."},
+					{
+						Name:        "condition",
+						Type:        "table",
+						Description: "Status condition to satisfy.",
+						Fields: []bt.LuaFieldDoc{
+							{Name: "mode", Type: "string", Description: "Match mode."},
+							{Name: "stat", Type: "buff_modifier_stat", Nullable: true, Description: "Optional stat filter."},
+						},
+					},
+				},
+				Returns:     "bool",
+				Description: "Stages a conditional cast.",
+			},
+		},
+	}
+}
+
+func TestRenderLuaDefinitionsMatchesGolden(t *testing.T) {
+	t.Parallel()
+
+	rendered, err := bt.RenderLuaDefinitions(luaDefinitionsFixture(), bt.LuaDefinitionsOptions{
+		Namespace: "DemoBT",
+		Header:    []string{"Generated from a test fixture."},
+	})
+	require.NoError(t, err)
+
+	goldenPath := filepath.Join("testdata", "luadefs_golden.lua")
+	if *updateGolden {
+		require.NoError(t, os.WriteFile(goldenPath, rendered, 0o600))
+	}
+	expected, err := os.ReadFile(goldenPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(expected), string(rendered))
+}
+
+func TestRenderLuaDefinitionsIsDeterministic(t *testing.T) {
+	t.Parallel()
+
+	spec := luaDefinitionsFixture()
+	first, err := bt.RenderLuaDefinitions(spec, bt.LuaDefinitionsOptions{})
+	require.NoError(t, err)
+	for range 8 {
+		repeated, repeatErr := bt.RenderLuaDefinitions(spec, bt.LuaDefinitionsOptions{})
+		require.NoError(t, repeatErr)
+		require.Equal(t, string(first), string(repeated))
+	}
+}
+
+func TestRenderLuaDefinitionsDefaultsNamespace(t *testing.T) {
+	t.Parallel()
+
+	rendered, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{}, bt.LuaDefinitionsOptions{})
+	require.NoError(t, err)
+	assert.Contains(t, string(rendered), `---@alias BT.Decision "success" | "failure" | "running"`)
+	assert.Contains(t, string(rendered), "---@class BT.Context")
+}
+
+func TestRenderLuaDefinitionsRejectsInvalidNamespace(t *testing.T) {
+	t.Parallel()
+
+	for _, namespace := range []string{"1bad", "has space", "has.dot", "has-dash", "-"} {
+		_, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{}, bt.LuaDefinitionsOptions{Namespace: namespace})
+		require.Error(t, err, namespace)
+		assert.Contains(t, err.Error(), "namespace")
+	}
+}
+
+// A method nested under a context field that does not exist would be silently
+// dropped from the definitions, so rendering fails closed instead.
+func TestRenderLuaDefinitionsRejectsUnreachableMethodPath(t *testing.T) {
+	t.Parallel()
+
+	_, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{
+		ContextFields: []bt.LuaFieldDoc{{Name: "tick", Type: "int64"}},
+		Queries:       []bt.LuaFunctionDoc{{Name: "missing.get", Returns: "bool"}},
+	}, bt.LuaDefinitionsOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing")
+}
+
+func TestRenderLuaDefinitionsRejectsDuplicateMethod(t *testing.T) {
+	t.Parallel()
+
+	_, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{
+		Queries: []bt.LuaFunctionDoc{{Name: "observe", Returns: "bool"}},
+		Actions: []bt.LuaActionDoc{{Name: "observe", Returns: "bool"}},
+	}, bt.LuaDefinitionsOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than once")
+}
+
+func TestRegistryLuaDefinitionsDocumentsBuiltInMemorySurface(t *testing.T) {
+	t.Parallel()
+
+	bridge := bt.MustNewLuaBridge[GuardTestBlackboard, *int]()
+	registry := bt.NewRegistry[GuardTestBlackboard, *int, bt.Empty]().SetLuaBridge(bridge)
+
+	rendered, err := registry.LuaDefinitions(bt.LuaDefinitionsOptions{})
+	require.NoError(t, err)
+	definitions := string(rendered)
+
+	// The trampoline always installs these, so the definitions must show them
+	// even though no host registered them.
+	assert.Contains(t, definitions, "---@class BT.State")
+	assert.Contains(t, definitions, "---@class BT.BlackboardCustom")
+	assert.Contains(t, definitions, "---@field state BT.State")
+	assert.Contains(t, definitions, "---@field custom BT.BlackboardCustom")
+	// Host blackboard fields are projected from the bt struct tags.
+	assert.Contains(t, definitions, "---@field waypoint integer")
+	assert.Contains(t, definitions, "---@field home_x integer")
+	// A writable host struct gets blackboard.read and blackboard.set.
+	assert.Contains(t, definitions, "---@field read fun(): table")
+	assert.Contains(t, definitions, "---@field set fun(name: string, value:")
+}
+
+// GuardTestBlackboard mirrors the guard example's host struct.
+type GuardTestBlackboard struct {
+	HomeX    int32  `bt:"home_x,readonly"`
+	Waypoint int32  `bt:"waypoint"`
+	Note     string `bt:"note,maxbytes=32"`
+}

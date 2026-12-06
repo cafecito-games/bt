@@ -531,6 +531,8 @@ type LuaBridge[B, E any] struct {
 	blackboardMethods map[string]luaBlackboardMethodBinding[B, E]
 	customMemoryTypes map[MemoryValueType]MemoryTypeCodec[B, E]
 
+	blackboardDescription string
+
 	contextHandleType    *luascript.HandleType
 	blackboardHandleType *luascript.HandleType
 }
@@ -631,6 +633,13 @@ func MustNewLuaBridge[B, E any]() *LuaBridge[B, E] {
 // WithMemoryPolicy sets the script memory policy (default MemoryPolicyStrict).
 func (bridge *LuaBridge[B, E]) WithMemoryPolicy(policy MemoryPolicy) *LuaBridge[B, E] {
 	bridge.memoryPolicy = policy
+	return bridge
+}
+
+// WithBlackboardDescription documents ctx.blackboard in generated API metadata
+// and editor definitions. It has no effect on evaluation.
+func (bridge *LuaBridge[B, E]) WithBlackboardDescription(description string) *LuaBridge[B, E] {
+	bridge.blackboardDescription = description
 	return bridge
 }
 
@@ -879,6 +888,49 @@ func (bridge *LuaBridge[B, E]) blackboardFieldDocs() []LuaFieldDoc {
 	return docs
 }
 
+// memoryValueUnion is the Lua-visible type expression for any value a script
+// memory scope accepts or returns.
+func (bridge *LuaBridge[B, E]) memoryValueUnion() string {
+	types := []string{"bool", "int32", "int64", "float64", "string"}
+	for _, customType := range bridge.orderedCustomMemoryTypes() {
+		types = append(types, string(customType))
+	}
+	return strings.Join(append(types, "nil"), "|")
+}
+
+// memoryScopeDocs documents the get/set/clear trio the trampoline always
+// installs on a script memory scope such as ctx.state.
+func (bridge *LuaBridge[B, E]) memoryScopeDocs(prefix string, scopeLabel string) []LuaFunctionDoc {
+	valueUnion := bridge.memoryValueUnion()
+	undeclared := "faults under the strict memory policy when the key is undeclared"
+	if bridge.memoryPolicy == MemoryPolicyBoundedDynamic {
+		undeclared = "accepts bounded undeclared keys under the bounded_dynamic memory policy"
+	}
+	return []LuaFunctionDoc{
+		{
+			Name:        prefix + ".get",
+			Parameters:  []LuaFunctionParamDoc{{Name: "key", Type: "string", Description: "Declared memory key name."}},
+			Returns:     valueUnion,
+			Description: fmt.Sprintf("Reads the staged or committed value of key in %s; %s, and returns nil when the key is unset.", scopeLabel, undeclared),
+		},
+		{
+			Name: prefix + ".set",
+			Parameters: []LuaFunctionParamDoc{
+				{Name: "key", Type: "string", Description: "Declared memory key name."},
+				{Name: "value", Type: valueUnion, Description: "Validated value to stage, or nil to clear the key."},
+			},
+			Returns:     "bool",
+			Description: fmt.Sprintf("Stages a validated write into %s, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.", scopeLabel),
+		},
+		{
+			Name:        prefix + ".clear",
+			Parameters:  []LuaFunctionParamDoc{{Name: "key", Type: "string", Description: "Declared memory key name."}},
+			Returns:     "bool",
+			Description: fmt.Sprintf("Stages clearing key in %s; returns false on an undeclared key.", scopeLabel),
+		},
+	}
+}
+
 func (bridge *LuaBridge[B, E]) queryDocs() []LuaFunctionDoc {
 	names := sortedKeys(bridge.queries)
 	docs := make([]LuaFunctionDoc, 0, len(names)+len(bridge.blackboardMethods))
@@ -896,6 +948,29 @@ func (bridge *LuaBridge[B, E]) queryDocs() []LuaFunctionDoc {
 		}
 		docs = append(docs, doc)
 	}
+	valueUnion := bridge.memoryValueUnion()
+	if bridge.hasHostBlackboardFields() {
+		docs = append(docs, LuaFunctionDoc{
+			Name:        "blackboard.read",
+			Returns:     "table",
+			Description: "Returns a fresh frozen table of every host blackboard field, reflecting writes staged earlier in this invocation.",
+		})
+		if bridge.hostSchema.hasWritable {
+			docs = append(docs, LuaFunctionDoc{
+				Name: "blackboard.set",
+				Parameters: []LuaFunctionParamDoc{
+					{Name: "name", Type: "string", Description: "Name of a non-readonly bt-tagged host blackboard field."},
+					{Name: "value", Type: valueUnion, Description: "Validated value to stage."},
+				},
+				Returns:     "bool",
+				Description: "Stages a validated write to a host blackboard field; returns false without mutating on an unknown or readonly field, a type mismatch, or an oversized string.",
+			})
+		}
+	} else {
+		docs = append(docs, bridge.memoryScopeDocs("blackboard", "tree-shared script memory")...)
+	}
+	docs = append(docs, bridge.memoryScopeDocs("blackboard.custom", "tree-shared script memory")...)
+	docs = append(docs, bridge.memoryScopeDocs("state", "this node instance's private script memory")...)
 	return docs
 }
 

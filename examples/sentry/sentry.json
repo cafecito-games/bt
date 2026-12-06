@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "sentry",
+  "shared_blackboard_keys": [
+    { "name": "alert_level", "type": "int32", "default": 0 }
+  ],
+  "root": {
+    "type": "Selector",
+    "children": [
+      { "type": "lua:raise-alert", "label": "alert", "params": { "threshold": 25 } },
+      { "type": "Succeeder", "label": "idle", "child": { "type": "lua:patrol" } }
+    ]
+  }
+}
