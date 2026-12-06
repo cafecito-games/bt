@@ -7,6 +7,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/cafecito-games/luascript/pkg/luascript"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -355,4 +356,59 @@ func TestHostBlackboardIsLiveState(t *testing.T) {
 	host.Alerts = 42
 	assert.Equal(t, int32(42), blackboard.Data.Alerts)
 	assert.Same(t, &blackboard.Data, tick.HostBlackboard())
+}
+
+// TestIntentsReadSeesLiveEnvironment pins the asymmetry an action group depends
+// on: a read happens now, so a method can decide whether to stage anything,
+// while the staged mutation still waits for the leaf to return cleanly.
+func TestIntentsReadSeesLiveEnvironment(t *testing.T) {
+	t.Parallel()
+
+	type world struct{ moves []string }
+
+	t.Run("zero value reads nothing", func(t *testing.T) {
+		t.Parallel()
+		called := false
+		bt.Intents[*world]{}.Read(func(*world) { called = true })
+		assert.False(t, called, "an unbound handle keeps a group usable in a unit test")
+	})
+
+	t.Run("a bound handle reads the environment the session holds", func(t *testing.T) {
+		t.Parallel()
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+
+		registry := bt.NewRegistry[bt.Empty, *world, bt.Empty]()
+		bridge, err := bt.NewLuaBridge[bt.Empty, *world]()
+		require.NoError(t, err)
+
+		var seen []string
+		var staged []string
+		bridge.Action("probe",
+			bt.LuaActionDoc{Name: "probe", Description: "Reads then stages.", Returns: "bool"},
+			luascript.Bool(false),
+			func(session *bt.LuaSession[bt.Empty, *world], _ *bt.HostCall) (luascript.Value, error) {
+				intents := bt.SessionIntents(session)
+				intents.Read(func(live *world) { seen = append(seen, live.moves...) })
+				intents.Do(func(live *world) { staged = append(staged, live.moves...) })
+				return luascript.Bool(true), nil
+			})
+		registry.SetLuaBridge(bridge)
+
+		treeSet, err := registry.CompileTreeSet(
+			map[string][]byte{"t.json": []byte(`{"schema_version":1,"name":"t","root":{"type":"lua:p"}}`)},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+				Type: "lua:p", APIVersion: bt.LuaLeafAPIVersion,
+				Source: []byte("return function(ctx)\n\tctx.probe()\n\treturn \"success\"\nend"),
+			}}})
+		require.NoError(t, err)
+
+		live := &world{moves: []string{"already here"}}
+		status := treeSet.MustBuild("t", bt.Empty{}).Tick(&bt.Tick[bt.Empty, *world]{
+			Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: live, Lua: runtime,
+		})
+		assert.Equal(t, bt.Success, status)
+		assert.Equal(t, []string{"already here"}, seen, "the read happened during the call")
+		assert.Equal(t, []string{"already here"}, staged, "and the staged change ran after it")
+	})
 }

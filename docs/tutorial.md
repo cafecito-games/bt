@@ -106,6 +106,22 @@ Two rules follow, both enforced:
 - An action group that holds the environment in a field is refused, because it
   leaves a route around the handle.
 
+An action often has to *look* at the world before deciding whether to stage
+anything -- whether an ability is off cooldown, whether the target already
+carries an effect. Read through the same handle:
+
+```go
+matched := false
+stage.Read(func(world *World) { matched = effectFilterMatches(world, filter) })
+if matched {
+    return false
+}
+```
+
+`Read` runs now; `Do` runs when the leaf returns cleanly. Reading through the
+handle is what lets the group hold nothing, which is what keeps the deferred
+path the only route to a mutation.
+
 Because the handle names the environment, registration for that group is
 generic only over the blackboard: `RegisterActions[B any](bridge
 *bt.LuaBridge[B, *World], ...)`.
@@ -275,16 +291,65 @@ This reaches `bt describe --json`, which is what agents and other tooling read.
 It does not reach the editor: LuaLS has nowhere to hang a parameter
 description on a `fun(...)` field type.
 
-### Passing a record back
+### Table parameters: the two kinds of record
 
-A parameter typed `*Record` accepts a record the leaf already holds, so a leaf
-can pass an entity straight back instead of carrying its reference around:
+A record parameter is one of two quite different things, and the surface says
+which.
+
+**A table the leaf writes.** A predicate, a filter, an options bag -- something
+a designer types out at the call site. Take it as a plain struct:
+
+```go
+// BoostUnless stages a buff on stat unless the target already carries an
+// effect the filter matches.
+//
+// stat: which statistic the buff modifies.
+// filter: the effect the target must not already carry.
+func (a *Actions) BoostUnless(stage bt.Intents[*World], stat Stat, filter EffectFilter) bool
+```
+
+```lua
+ctx.boost_unless("attack", {
+  mode = "absent",
+  id = "chill",
+  modifier = { stat = "speed", min_remaining_ticks = 5 },
+})
+```
+
+The generated binding decodes that table against the declared shape before the
+method runs. A key the struct does not declare, a member of the wrong type, an
+integer outside the Go field's range, a non-finite number: each is refused, and
+the leaf faults having changed nothing. Nested structs decode to their full
+depth, and a pointer field is simply absent when the table omits it.
+
+The decoder checks the *shape* only. Which combinations of fields are
+meaningful -- `mode` must be `present` or `absent`, `compare` requires `value`
+-- is the host's own rule, so write it as a method and call it first:
+
+```go
+func (filter EffectFilter) Valid() bool {
+	return filter.Mode == "present" || filter.Mode == "absent"
+}
+```
+
+That split keeps the declared type the single source of both the decoder and
+the editor class, while judgments about meaning stay in Go where they can be
+tested.
+
+**A record the host made.** An entity, a permission, a thing the leaf should
+not be able to invent. Wrap it in `bt.Handle`:
 
 ```go
 // GapTo reports the distance to a record a leaf already holds.
 //
 // target: a record taken from ctx.visible() or ctx.observe().
-func (q *Queries) GapTo(target *Observed) int32
+func (q *Queries) GapTo(target bt.Handle[Observed]) int32 {
+	entity := target.Value()
+	if entity == nil {
+		return -1
+	}
+	return entity.Distance
+}
 ```
 
 ```lua
@@ -292,9 +357,13 @@ local visible = ctx.visible()
 local gap = ctx.gap_to(visible[1])
 ```
 
-Take it as `*Record`, not `Record`: Lua passes back the handle the record was
-projected as, and the generator refuses the by-value form rather than copying
-silently.
+Now only a value an earlier host call returned is accepted; a leaf that writes
+`ctx.gap_to({ref = "forged", distance = 1})` faults. `Value()` returns nil when
+Lua passed nil, so `ctx.gap_to(ctx.observe())` stays legal when nothing is
+tracked.
+
+Plain is the default because it is what designers write; the wrapper marks the
+stricter case, where the record stands for something the host granted.
 
 ## Step 2 — Generate the bridge
 
@@ -569,6 +638,8 @@ surface that disagrees with its own documentation.
 | `bt.Budget` or `context.Context` on a field | A field is resolved without a host call, so it has neither |
 | A blackboard group holding `*B` while writing it | It leaves a route that never marks the blackboard dirty |
 | `bt.BlackboardWriter` outside a blackboard method group | Only a blackboard method writes the host blackboard |
+| `bt.Handle` wrapping anything but a projected record | There is no handle for a scalar to arrive as |
+| A nested list of records in a table a leaf writes | Half-decoding it would drop entries without saying so |
 
 ## Current limits
 
@@ -578,6 +649,9 @@ surface that disagrees with its own documentation.
   host object with its own methods still needs hand-written registration
 - **optional parameters** — a parameter may be nullable, but every parameter
   must still be passed
+- **a list inside a table a leaf writes** — a nested list of records is refused
+  rather than half-decoded; take the list as its own parameter, or accept the
+  record as `bt.Handle[T]`
 
 Hand-written registration covers all of these in the meantime, and mixes freely
 with generated groups.

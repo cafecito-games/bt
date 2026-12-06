@@ -103,6 +103,8 @@ type World struct {
 	TickSeen      int64
 	// SelfMovement is where the acting entity stands and is headed.
 	SelfMovement Movement
+	// RetreatSteps accumulates the tiles a leaf asked to fall back.
+	RetreatSteps int32
 }
 
 // Squad is the host blackboard: state every node in one tree shares for the
@@ -176,12 +178,16 @@ func (q *Queries) Visible() []Observed { return q.world.Visible }
 // GapTo reports the distance to a record a leaf already holds, so a leaf can
 // pass an entity straight back instead of carrying its reference around.
 //
+// Wrapping the parameter in bt.Handle asks for a record this host produced, so
+// a leaf cannot describe an entity it never saw by writing a table.
+//
 // target: a record taken from ctx.visible() or ctx.observe().
-func (q *Queries) GapTo(target *Observed) int32 {
-	if target == nil {
+func (q *Queries) GapTo(target bt.Handle[Observed]) int32 {
+	entity := target.Value()
+	if entity == nil {
 		return -1
 	}
-	return target.Distance
+	return entity.Distance
 }
 
 // SquadSize reports how many allies share the acting entity's squad.
@@ -228,6 +234,101 @@ func (a *Actions) Flee(stage bt.Intents[*World]) bool {
 		world.Actions = append(world.Actions, "flee")
 	})
 	return true
+}
+
+// Retreat stages a withdrawal of steps tiles toward the spawn anchor.
+//
+// steps: how many tiles to fall back.
+func (a *Actions) Retreat(stage bt.Intents[*World], steps int32) bool {
+	if steps <= 0 {
+		return false
+	}
+	stage.Do(func(world *World) {
+		world.RetreatSteps += steps
+	})
+	return true
+}
+
+// EffectFilter selects which effects on the target a decision cares about. A
+// leaf writes one as a table literal, so it is decoded against this shape
+// rather than passed back as something the host made.
+type EffectFilter struct {
+	// Whether the matched effect must be present or absent.
+	Mode string
+	// Authored effect identifier to match; omit to match any effect.
+	ID *string
+	// Narrows the match to one of the effect's stat modifiers.
+	Modifier *ModifierFilter
+}
+
+// ModifierFilter narrows an effect match to a single stat modifier.
+type ModifierFilter struct {
+	// Which statistic the modifier must change.
+	Stat Stat
+	// Magnitude the modifier is compared against; omit to match any magnitude.
+	Value *float64
+	// Minimum ticks that must remain on the effect; omit to accept any.
+	MinRemainingTicks *int32
+}
+
+// Valid reports whether the combination of fields is meaningful. Decoding
+// checks the shape; which combinations mean something is this host's rule.
+func (filter EffectFilter) Valid() bool {
+	return filter.Mode == "present" || filter.Mode == "absent"
+}
+
+// BoostUnless stages a buff on stat unless the target already carries an effect
+// the filter matches, so a leaf can express a guard without two round trips.
+//
+// stat: which statistic the buff modifies.
+// filter: the effect the target must not already carry.
+func (a *Actions) BoostUnless(stage bt.Intents[*World], stat Stat, filter EffectFilter) bool {
+	if !filter.Valid() {
+		return false
+	}
+	// Reading through the staging handle, rather than holding the world, is
+	// what keeps the only route to a mutation the deferred one.
+	matched := false
+	stage.Read(func(world *World) { matched = effectFilterMatches(world, filter) })
+	// "present" requires a match, "absent" requires none.
+	if matched != (filter.Mode == "present") {
+		return false
+	}
+	stage.Do(func(world *World) {
+		if world.Boosted == nil {
+			world.Boosted = map[Stat]bool{}
+		}
+		world.Boosted[stat] = true
+	})
+	return true
+}
+
+// effectFilterMatches reports whether the target carries a matching effect.
+func effectFilterMatches(world *World, filter EffectFilter) bool {
+	if world == nil || world.Target == nil {
+		return false
+	}
+	for _, effect := range world.Target.Effects {
+		if filter.ID != nil && effect.ID != *filter.ID {
+			continue
+		}
+		if filter.Modifier == nil {
+			return true
+		}
+		if filter.Modifier.MinRemainingTicks != nil &&
+			effect.RemainingTicks < *filter.Modifier.MinRemainingTicks {
+			continue
+		}
+		for _, modifier := range effect.Modifiers {
+			if modifier.Stat != filter.Modifier.Stat {
+				continue
+			}
+			if filter.Modifier.Value == nil || modifier.Value == *filter.Modifier.Value {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Boost stages a buff on stat for the acting entity.

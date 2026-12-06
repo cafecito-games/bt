@@ -101,6 +101,13 @@ type Type struct {
 	Record string
 	// Enum marks a named string type with a closed constant vocabulary.
 	Enum bool
+	// Handle marks a record parameter wrapped in bt.Handle, which Lua must pass
+	// back as a value the host produced rather than author as a table literal.
+	Handle bool
+	// Minimum and Maximum bound an integer value to the Go type's own range, so
+	// an argument Lua supplies outside it is refused instead of truncated.
+	// Both are zero for a non-integer type.
+	Minimum, Maximum int64
 	// Element is the element type of a slice, or the pointed-to type of a
 	// pointer, so conversions can recurse into it.
 	Element *Type

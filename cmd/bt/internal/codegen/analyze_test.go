@@ -103,3 +103,23 @@ func TestAnalyzeToleratesReferencesToPendingGeneratedSymbols(t *testing.T) {
 	require.Len(t, surface.Groups, 1)
 	assert.Equal(t, "Queries", surface.Groups[0].GoName)
 }
+
+func TestAnalyzeRejectsAHandleWrappingAScalar(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/badhandle", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "which only wraps a struct the surface projects")
+}
+
+func TestEmitRejectsAListInsideATableALeafAuthors(t *testing.T) {
+	t.Parallel()
+
+	surface, err := Analyze("testdata/listliteral", "", true)
+	require.NoError(t, err, "the shape is analyzable; only decoding it is not")
+
+	_, err = Emit(surface)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is a list of Tag inside a table a leaf authors")
+	assert.Contains(t, err.Error(), "bt.Handle[Filter]")
+}

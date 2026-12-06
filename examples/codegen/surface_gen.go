@@ -6,6 +6,8 @@
 package codegen
 
 import (
+	"fmt"
+
 	"github.com/cafecito-games/luascript/pkg/luascript"
 
 	"github.com/cafecito-games/bt/pkg/bt"
@@ -106,6 +108,60 @@ var effectListHandleType = mustHandleType("bt.Effect[]", luascript.HandleTypeOpt
 	},
 })
 
+// effectFilterField reads one projected field of EffectFilter.
+func effectFilterField(value *EffectFilter, field string) luascript.Value {
+	switch field {
+	case "mode":
+		return luascript.String(string(value.Mode))
+	case "id":
+		return luaOptional(value.ID, func(value string) luascript.Value { return luascript.String(string(value)) })
+	case "modifier":
+		return luaOptionalHandle(value.Modifier, modifierFilterHandleType)
+	}
+	return luascript.Nil()
+}
+
+// effectFilterFieldNames lists EffectFilter's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var effectFilterFieldNames = []string{"mode", "id", "modifier"}
+
+// effectFilterHandleType projects EffectFilter lazily: a field is read from the Go
+// value only when Lua asks for it.
+var effectFilterHandleType = mustHandleType("bt.EffectFilter", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*EffectFilter)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return effectFilterField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*EffectFilter)
+		next := nextFieldIndex(effectFilterFieldNames, previousKey)
+		if value == nil || next >= len(effectFilterFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := effectFilterFieldNames[next]
+		return luascript.String(name), effectFilterField(value, name), nil
+	},
+})
+
+// effectFilterListHandleType projects a []EffectFilter without building a
+// table per element, so a leaf that reads one record pays for one.
+var effectFilterListHandleType = mustHandleType("bt.EffectFilter[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]EffectFilter)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]EffectFilter)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return effectFilterHandleType.New(&records[index-1]), nil
+	},
+})
+
 // modifierField reads one projected field of Modifier.
 func modifierField(value *Modifier, field string) luascript.Value {
 	switch field {
@@ -155,6 +211,60 @@ var modifierListHandleType = mustHandleType("bt.Modifier[]", luascript.HandleTyp
 			return luascript.Nil(), nil
 		}
 		return modifierHandleType.New(&records[index-1]), nil
+	},
+})
+
+// modifierFilterField reads one projected field of ModifierFilter.
+func modifierFilterField(value *ModifierFilter, field string) luascript.Value {
+	switch field {
+	case "stat":
+		return luascript.String(string(value.Stat))
+	case "value":
+		return luaOptional(value.Value, func(value float64) luascript.Value { return luascript.Float(value) })
+	case "min_remaining_ticks":
+		return luaOptional(value.MinRemainingTicks, func(value int32) luascript.Value { return luascript.Int(int64(value)) })
+	}
+	return luascript.Nil()
+}
+
+// modifierFilterFieldNames lists ModifierFilter's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var modifierFilterFieldNames = []string{"stat", "value", "min_remaining_ticks"}
+
+// modifierFilterHandleType projects ModifierFilter lazily: a field is read from the Go
+// value only when Lua asks for it.
+var modifierFilterHandleType = mustHandleType("bt.ModifierFilter", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*ModifierFilter)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return modifierFilterField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*ModifierFilter)
+		next := nextFieldIndex(modifierFilterFieldNames, previousKey)
+		if value == nil || next >= len(modifierFilterFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := modifierFilterFieldNames[next]
+		return luascript.String(name), modifierFilterField(value, name), nil
+	},
+})
+
+// modifierFilterListHandleType projects a []ModifierFilter without building a
+// table per element, so a leaf that reads one record pays for one.
+var modifierFilterListHandleType = mustHandleType("bt.ModifierFilter[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]ModifierFilter)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]ModifierFilter)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return modifierFilterHandleType.New(&records[index-1]), nil
 	},
 })
 
@@ -383,11 +493,29 @@ func effectFields() []bt.LuaFieldDoc {
 	}
 }
 
+// effectFilterFields documents EffectFilter for generated API metadata.
+func effectFilterFields() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "mode", Type: "string", Nullable: false, Description: "Whether the matched effect must be present or absent."},
+		{Name: "id", Type: "string", Nullable: true, Description: "Authored effect identifier to match; omit to match any effect."},
+		{Name: "modifier", Type: "table", Nullable: true, Description: "Narrows the match to one of the effect's stat modifiers.", Class: "ModifierFilter", Fields: modifierFilterFields()},
+	}
+}
+
 // modifierFields documents Modifier for generated API metadata.
 func modifierFields() []bt.LuaFieldDoc {
 	return []bt.LuaFieldDoc{
 		{Name: "stat", Type: "stat", Nullable: false, Description: "Which statistic the modifier changes."},
 		{Name: "value", Type: "float64", Nullable: false, Description: "The modifier's magnitude."},
+	}
+}
+
+// modifierFilterFields documents ModifierFilter for generated API metadata.
+func modifierFilterFields() []bt.LuaFieldDoc {
+	return []bt.LuaFieldDoc{
+		{Name: "stat", Type: "stat", Nullable: false, Description: "Which statistic the modifier must change."},
+		{Name: "value", Type: "float64", Nullable: true, Description: "Magnitude the modifier is compared against; omit to match any magnitude."},
+		{Name: "min_remaining_ticks", Type: "int32", Nullable: true, Description: "Minimum ticks that must remain on the effect; omit to accept any."},
 	}
 }
 
@@ -462,6 +590,30 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 			result := resolve(session).Boost(bt.SessionIntents(session), Stat(arg0))
 			return luascript.Bool(result), nil
 		})
+	bridge.Action("boost_unless", bt.LuaActionDoc{
+		Name: "boost_unless",
+		Parameters: []bt.LuaFunctionParamDoc{
+			{Name: "stat", Type: "stat", Nullable: false, Description: "which statistic the buff modifies."},
+			{Name: "filter", Type: "table", Nullable: false, Description: "the effect the target must not already carry.", Class: "EffectFilter", Fields: effectFilterFields()},
+		},
+		Returns:     "bool",
+		Description: "BoostUnless stages a buff on stat unless the target already carries an effect the filter matches, so a leaf can express a guard without two round trips.",
+	}, luascript.Bool(false),
+		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
+			arg0, err := call.ArgString(0)
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			arg1, err := effectFilterFromLua(call.Arg(1), 1)
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			if arg1 == nil {
+				return luascript.Nil(), fmt.Errorf("argument #%d: %s is required", 2, "EffectFilter")
+			}
+			result := resolve(session).BoostUnless(bt.SessionIntents(session), Stat(arg0), *arg1)
+			return luascript.Bool(result), nil
+		})
 	bridge.Action("flee", bt.LuaActionDoc{
 		Name:        "flee",
 		Returns:     "bool",
@@ -469,6 +621,25 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 	}, luascript.Bool(false),
 		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
 			result := resolve(session).Flee(bt.SessionIntents(session))
+			return luascript.Bool(result), nil
+		})
+	bridge.Action("retreat", bt.LuaActionDoc{
+		Name: "retreat",
+		Parameters: []bt.LuaFunctionParamDoc{
+			{Name: "steps", Type: "int32", Nullable: false, Description: "how many tiles to fall back."},
+		},
+		Returns:     "bool",
+		Description: "Retreat stages a withdrawal of steps tiles toward the spawn anchor.",
+	}, luascript.Bool(false),
+		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
+			arg0, err := call.ArgInt(0)
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			if arg0 < -2147483648 || arg0 > 2147483647 {
+				return luascript.Nil(), fmt.Errorf("argument #%d: integer %d is outside [%d, %d]", 1, arg0, -2147483648, 2147483647)
+			}
+			result := resolve(session).Retreat(bt.SessionIntents(session), int32(arg0))
 			return luascript.Bool(result), nil
 		})
 }
@@ -516,14 +687,14 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			{Name: "target", Type: "table", Nullable: true, Description: "a record taken from ctx.visible() or ctx.observe().", Class: "Observed", Fields: observedFields()},
 		},
 		Returns:     "int32",
-		Description: "GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around.",
+		Description: "GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around. Wrapping the parameter in bt.Handle asks for a record this host produced, so a leaf cannot describe an entity it never saw by writing a table.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
 			arg0, err := bt.HandleArg[Observed](call, 0, "bt.Observed")
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			result := resolve(session).GapTo(arg0)
+			result := resolve(session).GapTo(bt.NewHandle(arg0))
 			return luascript.Int(int64(result)), nil
 		})
 	bridge.Query("is_boosted", bt.LuaFunctionDoc{
@@ -626,4 +797,87 @@ func RegisterSquadMethods[E any](bridge *bt.LuaBridge[Squad, E], resolve func(*b
 			result := resolve(session).RaiseAlert(bt.SessionBlackboardWriter(session))
 			return luascript.Int(int64(result)), nil
 		})
+}
+
+// effectFilterFromLua decodes EffectFilter from the table a leaf authored. A key the
+// declaration does not name, a member of the wrong type, and a member the
+// table omits that is not a pointer are each refused, so which keys a leaf
+// may leave out is exactly what the editor's class says. Rules about which
+// combinations are meaningful stay with EffectFilter itself.
+func effectFilterFromLua(value luascript.Value, argument int) (*EffectFilter, error) {
+	if value.IsNil() {
+		return nil, nil
+	}
+	members, err := bt.LuaRecordFields(value, "EffectFilter", effectFilterFields())
+	if err != nil {
+		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
+	}
+	decoded := &EffectFilter{}
+	if member, present := members["mode"]; present && !member.IsNil() {
+		decodedMember, err := bt.LuaRecordString("EffectFilter", "mode", member)
+		if err != nil {
+			return nil, err
+		}
+		decoded.Mode = string(decodedMember)
+	} else {
+		return nil, bt.LuaRecordMissing("EffectFilter", "mode")
+	}
+	if member, present := members["id"]; present && !member.IsNil() {
+		decodedMember, err := bt.LuaRecordString("EffectFilter", "id", member)
+		if err != nil {
+			return nil, err
+		}
+		converted := string(decodedMember)
+		decoded.ID = &converted
+	}
+	if member, present := members["modifier"]; present && !member.IsNil() {
+		nested, err := modifierFilterFromLua(member, argument)
+		if err != nil {
+			return nil, err
+		}
+		decoded.Modifier = nested
+	}
+	return decoded, nil
+}
+
+// modifierFilterFromLua decodes ModifierFilter from the table a leaf authored. A key the
+// declaration does not name, a member of the wrong type, and a member the
+// table omits that is not a pointer are each refused, so which keys a leaf
+// may leave out is exactly what the editor's class says. Rules about which
+// combinations are meaningful stay with ModifierFilter itself.
+func modifierFilterFromLua(value luascript.Value, argument int) (*ModifierFilter, error) {
+	if value.IsNil() {
+		return nil, nil
+	}
+	members, err := bt.LuaRecordFields(value, "ModifierFilter", modifierFilterFields())
+	if err != nil {
+		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
+	}
+	decoded := &ModifierFilter{}
+	if member, present := members["stat"]; present && !member.IsNil() {
+		decodedMember, err := bt.LuaRecordString("ModifierFilter", "stat", member)
+		if err != nil {
+			return nil, err
+		}
+		decoded.Stat = Stat(decodedMember)
+	} else {
+		return nil, bt.LuaRecordMissing("ModifierFilter", "stat")
+	}
+	if member, present := members["value"]; present && !member.IsNil() {
+		decodedMember, err := bt.LuaRecordFloat("ModifierFilter", "value", member)
+		if err != nil {
+			return nil, err
+		}
+		converted := float64(decodedMember)
+		decoded.Value = &converted
+	}
+	if member, present := members["min_remaining_ticks"]; present && !member.IsNil() {
+		decodedMember, err := bt.LuaRecordInt("ModifierFilter", "min_remaining_ticks", member, -2147483648, 2147483647)
+		if err != nil {
+			return nil, err
+		}
+		converted := int32(decodedMember)
+		decoded.MinRemainingTicks = &converted
+	}
+	return decoded, nil
 }

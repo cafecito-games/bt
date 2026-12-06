@@ -494,3 +494,233 @@ end
 	})
 	assert.Equal(t, bt.Success, status, "the record round-tripped as a handle")
 }
+
+// runLiteralLeaf ticks one leaf against a world and reports its status plus any
+// fault, so each table-literal case reads as one line.
+func runLiteralLeaf(t *testing.T, world *codegen.World, source string) (bt.Status, []bt.LuaFault) {
+	t.Helper()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"t.json": []byte(`{"schema_version":1,"name":"t","root":{"type":"lua:probe"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type:       "lua:probe",
+			APIVersion: bt.LuaLeafAPIVersion,
+			SourceName: "probe.lua",
+			Source:     []byte(source),
+		}}},
+	)
+	require.NoError(t, err)
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+	runtime.BeginTick(1)
+
+	status := treeSet.MustBuild("t", bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[codegen.Squad]{}, Env: world, Lua: runtime,
+	})
+	return status, runtime.Faults()
+}
+
+func chilledWorld() *codegen.World {
+	return &codegen.World{
+		Target: &codegen.Observed{
+			Ref: "e1",
+			Effects: []codegen.Effect{{
+				ID:             "chill",
+				RemainingTicks: 20,
+				Modifiers:      []codegen.Modifier{{Stat: codegen.StatSpeed, Value: 0.5}},
+			}},
+		},
+	}
+}
+
+// TestGeneratedActionDecodesATableLiteral is the shape a designer actually
+// writes: a predicate authored in Lua, decoded against the declared record.
+func TestGeneratedActionDecodesATableLiteral(t *testing.T) {
+	t.Parallel()
+
+	t.Run("absent guard passes when nothing matches", func(t *testing.T) {
+		t.Parallel()
+		world := &codegen.World{Target: &codegen.Observed{Ref: "e1"}}
+		status, faults := runLiteralLeaf(t, world, `return function(ctx)
+	if ctx.boost_unless("attack", {mode = "absent", id = "chill"}) then
+		return "success"
+	end
+	return "failure"
+end`)
+		require.Empty(t, faults)
+		assert.Equal(t, bt.Success, status)
+		assert.True(t, world.Boosted[codegen.StatAttack], "the staged buff committed")
+	})
+
+	t.Run("absent guard blocks when the effect is there", func(t *testing.T) {
+		t.Parallel()
+		world := chilledWorld()
+		status, faults := runLiteralLeaf(t, world, `return function(ctx)
+	if ctx.boost_unless("attack", {mode = "absent", id = "chill"}) then
+		return "success"
+	end
+	return "failure"
+end`)
+		require.Empty(t, faults)
+		assert.Equal(t, bt.Failure, status)
+		assert.False(t, world.Boosted[codegen.StatAttack])
+	})
+
+	t.Run("a nested table decodes too", func(t *testing.T) {
+		t.Parallel()
+		world := chilledWorld()
+		status, faults := runLiteralLeaf(t, world, `return function(ctx)
+	-- The chill's speed modifier is 0.5 with 20 ticks left, so this matches and
+	-- the absent guard refuses the buff.
+	if ctx.boost_unless("attack", {
+		mode = "absent",
+		modifier = {stat = "speed", value = 0.5, min_remaining_ticks = 5},
+	}) then
+		return "success"
+	end
+	return "failure"
+end`)
+		require.Empty(t, faults)
+		assert.Equal(t, bt.Failure, status, "the nested modifier filter matched")
+	})
+
+	t.Run("a nested table that does not match lets the buff through", func(t *testing.T) {
+		t.Parallel()
+		world := chilledWorld()
+		status, faults := runLiteralLeaf(t, world, `return function(ctx)
+	if ctx.boost_unless("attack", {
+		mode = "absent",
+		modifier = {stat = "speed", min_remaining_ticks = 50},
+	}) then
+		return "success"
+	end
+	return "failure"
+end`)
+		require.Empty(t, faults)
+		assert.Equal(t, bt.Success, status, "20 remaining ticks is below the floor of 50")
+	})
+}
+
+// TestGeneratedActionRefusesAMalformedTable pins the decoder's fail-closed
+// rules, which is what keeps a typo from reading as a filter that matches
+// nothing.
+func TestGeneratedActionRefusesAMalformedTable(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		call    string
+		message string
+	}{
+		{
+			name:    "undeclared key",
+			call:    `{mode = "absent", nope = 1}`,
+			message: "EffectFilter.nope: no such field; declared fields are id, mode, modifier",
+		},
+		{
+			name:    "wrong member type",
+			call:    `{mode = 7}`,
+			message: "EffectFilter.mode: expected a string, got integer",
+		},
+		{
+			name:    "wrong nested member type",
+			call:    `{mode = "absent", modifier = {stat = "speed", value = "fast"}}`,
+			message: "ModifierFilter.value: expected a number, got string",
+		},
+		{
+			name:    "undeclared nested key",
+			call:    `{mode = "absent", modifier = {stat = "speed", ticks = 1}}`,
+			message: "ModifierFilter.ticks: no such field",
+		},
+		{
+			name:    "not a table at all",
+			call:    `"absent"`,
+			message: "EffectFilter: expected a table, got string",
+		},
+		{
+			name:    "an integer member outside the Go type's range",
+			call:    `{mode = "absent", modifier = {stat = "speed", min_remaining_ticks = 4294967296}}`,
+			message: "ModifierFilter.min_remaining_ticks: integer 4294967296 is outside [-2147483648, 2147483647]",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			status, faults := runLiteralLeaf(t, chilledWorld(),
+				`return function(ctx)
+	ctx.boost_unless("attack", `+testCase.call+`)
+	return "success"
+end`)
+			assert.Equal(t, bt.Failure, status, "a refused argument faults the leaf")
+			require.Len(t, faults, 1)
+			assert.Contains(t, faults[0].Detail, testCase.message)
+		})
+	}
+}
+
+// TestGeneratedHandleParameterRefusesATableLiteral is the other half of the
+// pair: bt.Handle asks for a record this host made, so a leaf cannot describe
+// an entity it never saw.
+func TestGeneratedHandleParameterRefusesATableLiteral(t *testing.T) {
+	t.Parallel()
+
+	status, faults := runLiteralLeaf(t, &codegen.World{}, `return function(ctx)
+	ctx.gap_to({ref = "forged", distance = 1})
+	return "success"
+end`)
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, faults, 1)
+	assert.Contains(t, faults[0].Detail, "expected bt.Observed handle, got table")
+}
+
+// TestGeneratedScalarParameterRefusesANarrowingValue pins the other half of the
+// range check: an integer parameter narrower than the int64 Lua supplies is
+// refused, where the Go conversion alone would have truncated it into range.
+func TestGeneratedScalarParameterRefusesANarrowingValue(t *testing.T) {
+	t.Parallel()
+
+	world := &codegen.World{}
+	status, faults := runLiteralLeaf(t, world, `return function(ctx)
+	-- 2^32 truncates to 0 as an int32, which would read as "retreat nowhere"
+	-- rather than as a value this surface does not accept.
+	ctx.retreat(4294967296)
+	return "success"
+end`)
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, faults, 1)
+	assert.Contains(t, faults[0].Detail, "integer 4294967296 is outside [-2147483648, 2147483647]")
+	assert.Zero(t, world.RetreatSteps, "nothing was staged")
+}
+
+// TestGeneratedHandleParameterAcceptsNil keeps a nullable handle parameter
+// usable: ctx.gap_to(ctx.observe()) has to survive observe() returning nil.
+func TestGeneratedHandleParameterAcceptsNil(t *testing.T) {
+	t.Parallel()
+
+	status, faults := runLiteralLeaf(t, &codegen.World{}, `return function(ctx)
+	if ctx.gap_to(ctx.observe()) == -1 then
+		return "success"
+	end
+	return "failure"
+end`)
+	require.Empty(t, faults)
+	assert.Equal(t, bt.Success, status)
+}
+
+// TestGeneratedActionRequiresNonPointerMembers keeps the decoder and the editor
+// class saying the same thing: a member Go cannot leave absent is required in
+// both, so a leaf never passes a table the editor accepted and the host refused.
+func TestGeneratedActionRequiresNonPointerMembers(t *testing.T) {
+	t.Parallel()
+
+	status, faults := runLiteralLeaf(t, chilledWorld(), `return function(ctx)
+	-- mode is a plain string in Go, so it is not a key a leaf may omit.
+	ctx.boost_unless("attack", {id = "chill"})
+	return "success"
+end`)
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, faults, 1)
+	assert.Contains(t, faults[0].Detail, "EffectFilter.mode: required, and the table omits it")
+}

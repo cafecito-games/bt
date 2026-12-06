@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"math"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,6 +23,10 @@ const budgetTypeName = "Budget"
 // blackboardWriterTypeName is the handle that reads and updates the host
 // blackboard, and that marks a blackboard method as mutating.
 const blackboardWriterTypeName = "BlackboardWriter"
+
+// handleTypeName wraps a record parameter Lua must pass back as a host-made
+// value instead of authoring as a table literal.
+const handleTypeName = "Handle"
 
 // intentsTypeName is the staging handle a generated action method receives.
 // Mutating the host environment directly would escape the engine's commit
@@ -48,6 +53,20 @@ var fieldLikeKinds = map[Kind]bool{
 // Lua integer is. uint, uint64, and uintptr are deliberately absent: their
 // upper range cannot round-trip, and silently truncating a host value is worse
 // than refusing to generate for it.
+// scalarIntegerRanges bounds every accepted integer kind to its own range.
+// uint, uint64 and uintptr are deliberately absent, as elsewhere: their upper
+// half does not fit the int64 Lua integers arrive as.
+var scalarIntegerRanges = map[types.BasicKind][2]int64{
+	types.Int:    {math.MinInt64, math.MaxInt64},
+	types.Int8:   {math.MinInt8, math.MaxInt8},
+	types.Int16:  {math.MinInt16, math.MaxInt16},
+	types.Int32:  {math.MinInt32, math.MaxInt32},
+	types.Int64:  {math.MinInt64, math.MaxInt64},
+	types.Uint8:  {0, math.MaxUint8},
+	types.Uint16: {0, math.MaxUint16},
+	types.Uint32: {0, math.MaxUint32},
+}
+
 var scalarAPITypes = map[types.BasicKind]string{
 	types.Bool:    "bool",
 	types.Int:     "int64",
@@ -622,6 +641,23 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 // resolveType maps a Go type onto the bt API vocabulary, registering any
 // struct record or string enum it reaches.
 func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) {
+	if wrapped, isHandle := a.handleTypeArgument(goType, handleTypeName); isHandle {
+		inner, err := a.resolveType(wrapped, context)
+		if err != nil {
+			return Type{}, err
+		}
+		if inner.Record == "" {
+			return Type{}, fmt.Errorf(
+				"bt codegen: %s wraps %s in bt.Handle, which only wraps a struct the surface projects",
+				context, inner.GoName)
+		}
+		// A handle always arrives as a value or nil, so it is nullable whether
+		// or not the wrapped type was written as a pointer.
+		inner.Nullable = true
+		inner.Handle = true
+		inner.GoName = "bt.Handle[" + inner.Record + "]"
+		return inner, nil
+	}
 	if pointer, isPointer := goType.(*types.Pointer); isPointer {
 		inner, err := a.resolveType(pointer.Elem(), context)
 		if err != nil {
@@ -656,7 +692,7 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 		if !isScalar {
 			return Type{}, a.unsupportedType(goType, context)
 		}
-		return Type{API: api, GoName: basic.Name()}, nil
+		return withIntegerRange(Type{API: api, GoName: basic.Name()}, basic.Kind()), nil
 	}
 
 	switch underlying := named.Underlying().(type) {
@@ -675,7 +711,7 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 		if !isScalar {
 			return Type{}, a.unsupportedType(goType, context)
 		}
-		return Type{API: api, GoName: named.Obj().Name()}, nil
+		return withIntegerRange(Type{API: api, GoName: named.Obj().Name()}, underlying.Kind()), nil
 	case *types.Struct:
 		if err := a.registerRecord(named, underlying); err != nil {
 			return Type{}, err
@@ -684,6 +720,15 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 	default:
 		return Type{}, a.unsupportedType(goType, context)
 	}
+}
+
+// withIntegerRange stamps an integer type with its own range, so a generated
+// decode can refuse a value Lua supplies outside it rather than truncate.
+func withIntegerRange(resolved Type, kind types.BasicKind) Type {
+	if bounds, isInteger := scalarIntegerRanges[kind]; isInteger {
+		resolved.Minimum, resolved.Maximum = bounds[0], bounds[1]
+	}
+	return resolved
 }
 
 // isErrorType reports whether target is the builtin error interface.
