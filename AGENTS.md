@@ -11,7 +11,7 @@
 
 Use Go 1.26 or later, Task, and golangci-lint v2. Run these commands from the repository root.
 
-- `task ci` runs formatting checks, vet, lint, race tests, and a CGO-disabled build.
+- `task ci` runs formatting checks, module tidiness, vet, lint, race tests, and a CGO-disabled build.
 - `task build` compiles all packages with `CGO_ENABLED=0`.
 - `task test` runs the full test suite without caching. Use `task test:race` for race detection and `task bench` for benchmarks with allocation counts.
 - `task format` formats Go files and tidies module dependencies. Use `task format:check` to check formatting and `task lint` to run the linter.

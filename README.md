@@ -512,7 +512,7 @@ and hover docs.
 Requires Go 1.26+, [Task](https://taskfile.dev), and `golangci-lint` v2.
 
 ```sh
-task ci          # format check, vet, lint, race tests, CGO-disabled build
+task ci          # format check, tidy check, vet, lint, race tests, CGO-disabled build
 task test        # full suite, uncached
 task test:race   # race detector
 task bench       # benchmarks with allocation counts
