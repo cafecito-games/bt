@@ -1,0 +1,519 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+package codegen
+
+import (
+	"fmt"
+	"go/ast"
+	"go/types"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"golang.org/x/tools/go/packages"
+)
+
+const markerPackagePath = "github.com/cafecito-games/bt/pkg/bt"
+
+var markerKinds = map[string]Kind{
+	"FieldGroup":  KindField,
+	"QueryGroup":  KindQuery,
+	"ActionGroup": KindAction,
+}
+
+// scalarAPITypes maps Go basic types onto the bt API type vocabulary.
+var scalarAPITypes = map[types.BasicKind]string{
+	types.Bool:    "bool",
+	types.Int32:   "int32",
+	types.Int64:   "int64",
+	types.Float32: "float32",
+	types.Float64: "float64",
+	types.String:  "string",
+}
+
+// Analyze derives the Lua host surface from the Go package at patternDir.
+//
+// ignorePath names this generator's own output, whose type errors are expected
+// while regenerating and are ignored. Errors anywhere else fail the run.
+//
+// It otherwise fails closed: an exported method on a marked group whose
+// signature cannot be projected is an error, never a silent omission, because
+// a dropped member is a surface that silently disagrees with its generated
+// documentation.
+func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, error) {
+	mode := packages.NeedName | packages.NeedSyntax | packages.NeedTypes |
+		packages.NeedTypesInfo | packages.NeedDeps | packages.NeedImports
+	loaded, err := packages.Load(&packages.Config{Mode: mode, Dir: patternDir}, ".")
+	if err != nil {
+		return nil, fmt.Errorf("bt codegen: loading package: %w", err)
+	}
+	if len(loaded) != 1 {
+		return nil, fmt.Errorf("bt codegen: expected exactly one package in %s, found %d", patternDir, len(loaded))
+	}
+	pkg := loaded[0]
+	if err := firstForeignError(pkg, ignorePath); err != nil {
+		return nil, err
+	}
+
+	analyzer := &analyzer{
+		pkg:         pkg,
+		requireDocs: requireDocs,
+		surface:     &Surface{PackageName: pkg.Name},
+		docs:        collectDocComments(pkg),
+		recordSeen:  map[string]bool{},
+		enumSeen:    map[string]bool{},
+	}
+	if err := analyzer.run(); err != nil {
+		return nil, err
+	}
+	return analyzer.surface, nil
+}
+
+// firstForeignError reports the first package error that did not originate in
+// the generator's own output file.
+func firstForeignError(pkg *packages.Package, ignorePath string) error {
+	resolvedIgnore := ""
+	if ignorePath != "" {
+		if absolute, err := filepath.Abs(ignorePath); err == nil {
+			resolvedIgnore = absolute
+		}
+	}
+	for _, packageError := range pkg.Errors {
+		if resolvedIgnore != "" {
+			file, _, _ := strings.Cut(packageError.Pos, ":")
+			if absolute, err := filepath.Abs(file); err == nil && absolute == resolvedIgnore {
+				continue
+			}
+		}
+		return fmt.Errorf("bt codegen: package %s has errors: %v", pkg.Name, packageError)
+	}
+	return nil
+}
+
+type analyzer struct {
+	pkg         *packages.Package
+	requireDocs bool
+	surface     *Surface
+	docs        map[string]string
+	recordSeen  map[string]bool
+	enumSeen    map[string]bool
+}
+
+func (a *analyzer) run() error {
+	scope := a.pkg.Types.Scope()
+	var groupNames []string
+	groups := map[string]Kind{}
+
+	for _, name := range scope.Names() {
+		object, isType := scope.Lookup(name).(*types.TypeName)
+		if !isType {
+			continue
+		}
+		named, isNamed := object.Type().(*types.Named)
+		if !isNamed {
+			continue
+		}
+		structType, isStruct := named.Underlying().(*types.Struct)
+		if !isStruct {
+			continue
+		}
+		kind, found, err := a.groupKind(name, structType)
+		if err != nil {
+			return err
+		}
+		if found {
+			groups[name] = kind
+			groupNames = append(groupNames, name)
+		}
+	}
+	sort.Strings(groupNames)
+
+	for _, name := range groupNames {
+		group, err := a.analyzeGroup(name, groups[name])
+		if err != nil {
+			return err
+		}
+		a.surface.Groups = append(a.surface.Groups, *group)
+	}
+	return nil
+}
+
+// groupKind reports which marker a struct embeds, if any. A group embedding
+// anything else is refused: Go promotes the embedded type's methods, which
+// would widen the Lua surface without anyone declaring a method.
+func (a *analyzer) groupKind(typeName string, structType *types.Struct) (Kind, bool, error) {
+	var kind Kind
+	found := false
+	for field := range structType.Fields() {
+		if !field.Embedded() {
+			continue
+		}
+		markerKind, isMarker := a.markerKind(field.Type())
+		if !isMarker {
+			continue
+		}
+		if found {
+			return "", false, fmt.Errorf("bt codegen: %s embeds more than one surface group marker", typeName)
+		}
+		kind, found = markerKind, true
+	}
+	if !found {
+		return "", false, nil
+	}
+
+	// The type is a group, so every other embed is now fatal.
+	for field := range structType.Fields() {
+		if !field.Embedded() {
+			continue
+		}
+		if _, isMarker := a.markerKind(field.Type()); !isMarker {
+			return "", false, a.embeddingError(typeName, field.Type().String())
+		}
+	}
+	return kind, true, nil
+}
+
+// markerKind reports the surface role of an embedded bt marker type.
+func (a *analyzer) markerKind(embedded types.Type) (Kind, bool) {
+	named, isNamed := embedded.(*types.Named)
+	if !isNamed {
+		return "", false
+	}
+	object := named.Obj()
+	if object.Pkg() == nil || object.Pkg().Path() != markerPackagePath {
+		return "", false
+	}
+	kind, isMarker := markerKinds[object.Name()]
+	return kind, isMarker
+}
+
+func (a *analyzer) embeddingError(typeName, embedded string) error {
+	return fmt.Errorf(
+		"bt codegen: surface group %s embeds %s; Go promotes its methods onto the Lua surface, "+
+			"so a group may embed only its bt marker",
+		typeName, embedded,
+	)
+}
+
+func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
+	object := a.pkg.Types.Scope().Lookup(typeName)
+	named, _ := object.Type().(*types.Named)
+	group := &Group{GoName: typeName, Kind: kind}
+
+	pointer := types.NewPointer(named)
+	methodSet := types.NewMethodSet(pointer)
+	type entry struct {
+		name   string
+		method *types.Func
+	}
+	var entries []entry
+	for selection := range methodSet.Methods() {
+		method, isFunc := selection.Obj().(*types.Func)
+		if !isFunc || !method.Exported() {
+			continue
+		}
+		if method.Pkg() != a.pkg.Types {
+			continue
+		}
+		entries = append(entries, entry{name: method.Name(), method: method})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+
+	luaNames := map[string]string{}
+	for _, item := range entries {
+		member, err := a.analyzeMethod(typeName, kind, item.method)
+		if err != nil {
+			return nil, err
+		}
+		if existing, clash := luaNames[member.LuaName]; clash {
+			return nil, fmt.Errorf(
+				"bt codegen: %s.%s and %s.%s both map to Lua name %q",
+				typeName, existing, typeName, member.GoName, member.LuaName,
+			)
+		}
+		luaNames[member.LuaName] = member.GoName
+		group.Members = append(group.Members, *member)
+	}
+	return group, nil
+}
+
+func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func) (*Member, error) {
+	signature, _ := method.Type().(*types.Signature)
+	docKey := typeName + "." + method.Name()
+	description := a.docs[docKey]
+	if a.requireDocs && description == "" {
+		return nil, fmt.Errorf(
+			"bt codegen: %s has no doc comment; the comment becomes its hover documentation "+
+				"(pass --require-docs=false to allow undocumented members)",
+			docKey,
+		)
+	}
+
+	member := &Member{
+		GoName:      method.Name(),
+		LuaName:     snakeCase(method.Name()),
+		Description: description,
+	}
+	if override, hasOverride := parseNameDirective(description); hasOverride {
+		member.LuaName = override
+		member.Description = stripDirectives(description)
+	}
+
+	if kind == KindField && signature.Params().Len() != 0 {
+		return nil, fmt.Errorf(
+			"bt codegen: field group method %s takes parameters; fields are read without a call, "+
+				"so move it to a QueryGroup",
+			docKey,
+		)
+	}
+
+	for index := range signature.Params().Len() {
+		parameter := signature.Params().At(index)
+		if signature.Variadic() && index == signature.Params().Len()-1 {
+			return nil, fmt.Errorf("bt codegen: %s is variadic, which the Lua bridge cannot express", docKey)
+		}
+		resolved, err := a.resolveType(parameter.Type(), docKey+" parameter "+parameter.Name())
+		if err != nil {
+			return nil, err
+		}
+		name := parameter.Name()
+		if name == "" {
+			name = fmt.Sprintf("arg%d", index+1)
+		}
+		member.Params = append(member.Params, Param{
+			GoName:      name,
+			LuaName:     snakeCase(name),
+			Description: a.docs[docKey+"#"+parameter.Name()],
+			Type:        resolved,
+		})
+	}
+
+	if signature.Results().Len() != 1 {
+		return nil, fmt.Errorf(
+			"bt codegen: %s returns %d values; a Lua surface member must return exactly one",
+			docKey, signature.Results().Len(),
+		)
+	}
+	resolved, err := a.resolveType(signature.Results().At(0).Type(), docKey+" result")
+	if err != nil {
+		return nil, err
+	}
+	member.Return = Value{Type: resolved}
+	return member, nil
+}
+
+// resolveType maps a Go type onto the bt API vocabulary, registering any
+// struct record or string enum it reaches.
+func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) {
+	if pointer, isPointer := goType.(*types.Pointer); isPointer {
+		inner, err := a.resolveType(pointer.Elem(), context)
+		if err != nil {
+			return Type{}, err
+		}
+		inner.Nullable = true
+		inner.GoName = "*" + inner.GoName
+		return inner, nil
+	}
+	if slice, isSlice := goType.(*types.Slice); isSlice {
+		element, err := a.resolveType(slice.Elem(), context)
+		if err != nil {
+			return Type{}, err
+		}
+		return Type{
+			API:    "list<" + element.API + ">",
+			GoName: "[]" + element.GoName,
+			Record: element.Record,
+		}, nil
+	}
+
+	named, isNamed := goType.(*types.Named)
+	if !isNamed {
+		basic, isBasic := goType.(*types.Basic)
+		if !isBasic {
+			return Type{}, a.unsupportedType(goType, context)
+		}
+		api, isScalar := scalarAPITypes[basic.Kind()]
+		if !isScalar {
+			return Type{}, a.unsupportedType(goType, context)
+		}
+		return Type{API: api, GoName: basic.Name()}, nil
+	}
+
+	switch underlying := named.Underlying().(type) {
+	case *types.Basic:
+		if underlying.Kind() == types.String {
+			enum, err := a.registerEnum(named)
+			if err != nil {
+				return Type{}, err
+			}
+			if enum != "" {
+				return Type{API: enum, GoName: named.Obj().Name(), Enum: true}, nil
+			}
+			return Type{API: "string", GoName: named.Obj().Name()}, nil
+		}
+		api, isScalar := scalarAPITypes[underlying.Kind()]
+		if !isScalar {
+			return Type{}, a.unsupportedType(goType, context)
+		}
+		return Type{API: api, GoName: named.Obj().Name()}, nil
+	case *types.Struct:
+		if err := a.registerRecord(named, underlying); err != nil {
+			return Type{}, err
+		}
+		return Type{API: "table", GoName: named.Obj().Name(), Record: named.Obj().Name()}, nil
+	default:
+		return Type{}, a.unsupportedType(goType, context)
+	}
+}
+
+func (a *analyzer) unsupportedType(goType types.Type, context string) error {
+	return fmt.Errorf(
+		"bt codegen: %s has unsupported type %s; the Lua surface accepts bool, int32, int64, "+
+			"float32, float64, string, named string enums, structs, slices, and pointers to those",
+		context, goType.String(),
+	)
+}
+
+func (a *analyzer) registerRecord(named *types.Named, structType *types.Struct) error {
+	name := named.Obj().Name()
+	if a.recordSeen[name] {
+		return nil
+	}
+	a.recordSeen[name] = true
+
+	record := Record{GoName: name, Description: a.docs[name]}
+	for field := range structType.Fields() {
+		if !field.Exported() {
+			continue
+		}
+		resolved, err := a.resolveType(field.Type(), name+"."+field.Name())
+		if err != nil {
+			return err
+		}
+		description := a.docs[name+"."+field.Name()]
+		if a.requireDocs && description == "" {
+			return fmt.Errorf(
+				"bt codegen: %s.%s has no doc comment; the comment becomes its hover documentation",
+				name, field.Name(),
+			)
+		}
+		record.Fields = append(record.Fields, RecordField{
+			GoName:      field.Name(),
+			LuaName:     snakeCase(field.Name()),
+			Description: description,
+			Type:        resolved,
+		})
+	}
+	a.surface.Records = append(a.surface.Records, record)
+	return nil
+}
+
+// registerEnum collects the package-scope constants of a named string type,
+// which together form a closed vocabulary the Lua side can be typed against.
+func (a *analyzer) registerEnum(named *types.Named) (string, error) {
+	name := named.Obj().Name()
+	if a.enumSeen[name] {
+		return snakeCase(name), nil
+	}
+
+	var values []string
+	scope := a.pkg.Types.Scope()
+	for _, objectName := range scope.Names() {
+		constant, isConst := scope.Lookup(objectName).(*types.Const)
+		if !isConst {
+			continue
+		}
+		constNamed, isNamed := constant.Type().(*types.Named)
+		if !isNamed || constNamed.Obj().Name() != name {
+			continue
+		}
+		values = append(values, strings.Trim(constant.Val().String(), `"`))
+	}
+	if len(values) == 0 {
+		return "", nil
+	}
+	sort.Strings(values)
+
+	a.enumSeen[name] = true
+	a.surface.Enums = append(a.surface.Enums, Enum{
+		GoName:      name,
+		LuaName:     snakeCase(name),
+		Description: a.docs[name],
+		Values:      values,
+	})
+	return snakeCase(name), nil
+}
+
+// collectDocComments indexes doc comments by "Type", "Type.Member", and
+// "Type.Method#param". Doc comments do not survive compilation, so this is the
+// only route from a Go comment to editor hover text.
+func collectDocComments(pkg *packages.Package) map[string]string {
+	docs := map[string]string{}
+	for _, file := range pkg.Syntax {
+		for _, declaration := range file.Decls {
+			switch typed := declaration.(type) {
+			case *ast.FuncDecl:
+				if typed.Recv == nil || len(typed.Recv.List) == 0 {
+					continue
+				}
+				receiver := receiverTypeName(typed.Recv.List[0].Type)
+				if receiver == "" {
+					continue
+				}
+				docs[receiver+"."+typed.Name.Name] = commentText(typed.Doc)
+			case *ast.GenDecl:
+				for _, spec := range typed.Specs {
+					typeSpec, isType := spec.(*ast.TypeSpec)
+					if !isType {
+						continue
+					}
+					text := commentText(typeSpec.Doc)
+					if text == "" {
+						text = commentText(typed.Doc)
+					}
+					docs[typeSpec.Name.Name] = text
+					structType, isStruct := typeSpec.Type.(*ast.StructType)
+					if !isStruct {
+						continue
+					}
+					for _, field := range structType.Fields.List {
+						for _, fieldName := range field.Names {
+							fieldDoc := commentText(field.Doc)
+							if fieldDoc == "" {
+								fieldDoc = commentText(field.Comment)
+							}
+							docs[typeSpec.Name.Name+"."+fieldName.Name] = fieldDoc
+						}
+					}
+				}
+			}
+		}
+	}
+	return docs
+}
+
+func receiverTypeName(expr ast.Expr) string {
+	switch typed := expr.(type) {
+	case *ast.StarExpr:
+		return receiverTypeName(typed.X)
+	case *ast.Ident:
+		return typed.Name
+	default:
+		return ""
+	}
+}
+
+func commentText(group *ast.CommentGroup) string {
+	if group == nil {
+		return ""
+	}
+	var lines []string
+	for _, comment := range group.List {
+		text := strings.TrimPrefix(comment.Text, "//")
+		text = strings.TrimPrefix(text, "/*")
+		text = strings.TrimSuffix(text, "*/")
+		lines = append(lines, strings.TrimSpace(text))
+	}
+	return strings.TrimSpace(strings.Join(lines, " "))
+}

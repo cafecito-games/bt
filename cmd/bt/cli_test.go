@@ -248,3 +248,21 @@ func TestSentryExampleDefinitionsAreCurrent(t *testing.T) {
 		"examples/sentry/tools/lua/bt.d.lua is stale; regenerate it with "+
 			"`go run ./cmd/bt describe --definitions > examples/sentry/tools/lua/bt.d.lua`")
 }
+
+// The codegen example commits generated bridge registration. Regenerate with:
+//
+//	go generate ./examples/codegen
+func TestCodegenExampleIsCurrent(t *testing.T) {
+	t.Parallel()
+
+	packageDir := filepath.Join("..", "..", "examples", "codegen")
+	committed, err := os.ReadFile(filepath.Join(packageDir, "surface_gen.go"))
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"codegen", packageDir}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+
+	assert.Equal(t, string(committed), stdout.String(),
+		"examples/codegen/surface_gen.go is stale; regenerate it with `go generate ./examples/codegen`")
+}

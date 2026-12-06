@@ -1,0 +1,52 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+package codegen
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestAnalyzeRejectsPromotedMethods(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/badembed", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "promotes its methods")
+}
+
+func TestAnalyzeRejectsUndocumentedMember(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/undocumented", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no doc comment")
+
+	// The same package analyzes once documentation is not required.
+	surface, err := Analyze("testdata/undocumented", "", false)
+	require.NoError(t, err)
+	require.Len(t, surface.Groups, 1)
+	assert.Len(t, surface.Groups[0].Members, 1)
+}
+
+func TestAnalyzeRejectsLuaNameCollision(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/collision", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "both map to Lua name")
+}
+
+func TestAnalyzeSkipsUnexportedMethods(t *testing.T) {
+	t.Parallel()
+
+	surface, err := Analyze("testdata/goodsurface", "", true)
+	require.NoError(t, err)
+	require.Len(t, surface.Groups, 1)
+	require.Len(t, surface.Groups[0].Members, 1)
+	assert.Equal(t, "distance", surface.Groups[0].Members[0].LuaName)
+	assert.Equal(t, KindQuery, surface.Groups[0].Kind)
+}

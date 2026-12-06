@@ -1,0 +1,96 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+// Package codegen derives a behavior tree Lua host surface from ordinary Go
+// declarations and renders the bridge registration for it.
+package codegen
+
+// Kind is the surface role a marked group plays.
+type Kind string
+
+const (
+	// KindField exposes zero-argument methods as lazy ctx.<name> fields.
+	KindField Kind = "field"
+	// KindQuery exposes methods as charged read-only ctx.<name>(...) calls.
+	KindQuery Kind = "query"
+	// KindAction exposes methods as charged mutating ctx.<name>(...) calls.
+	KindAction Kind = "action"
+)
+
+// Group is one marked host struct and the surface members declared on it.
+type Group struct {
+	// GoName is the struct's Go type name, used for the generated receiver.
+	GoName string
+	Kind   Kind
+	// Members are the exported methods declared on the group, in source order.
+	Members []Member
+}
+
+// Member is one exported method projected onto the Lua surface.
+type Member struct {
+	GoName      string
+	LuaName     string
+	Description string
+	Params      []Param
+	Return      Value
+}
+
+// Param is one method parameter.
+type Param struct {
+	GoName      string
+	LuaName     string
+	Description string
+	Type        Type
+}
+
+// Value is a method result.
+type Value struct {
+	Type Type
+}
+
+// Type is a Go type resolved onto the bt API type vocabulary.
+type Type struct {
+	// API is the bt type name, such as int32, string, table, or list<table>.
+	API string
+	// GoName is the Go type as written, for generated conversions.
+	GoName string
+	// Nullable is set for pointer types, which Lua sees as a value or nil.
+	Nullable bool
+	// Record names the struct type this value projects, when API is table or
+	// list<table>.
+	Record string
+	// Enum marks a named string type with a closed constant vocabulary.
+	Enum bool
+}
+
+// Record is a struct type projected into a Lua table.
+type Record struct {
+	GoName      string
+	Description string
+	Fields      []RecordField
+}
+
+// RecordField is one exported field of a projected struct.
+type RecordField struct {
+	GoName      string
+	LuaName     string
+	Description string
+	Type        Type
+}
+
+// Enum is a named string type whose package-scope constants form a closed
+// vocabulary.
+type Enum struct {
+	GoName      string
+	LuaName     string
+	Description string
+	Values      []string
+}
+
+// Surface is everything `bt codegen` derived from one package.
+type Surface struct {
+	PackageName string
+	Groups      []Group
+	Records     []Record
+	Enums       []Enum
+}

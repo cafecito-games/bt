@@ -1,0 +1,99 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+// Package codegen shows a Lua host surface declared as ordinary Go. Run
+// `go generate ./examples/codegen` to regenerate the bridge registration.
+package codegen
+
+import "github.com/cafecito-games/bt/pkg/bt"
+
+//go:generate go run ../../cmd/bt codegen . --out surface_gen.go
+
+// Stat names a character statistic a buff may modify.
+type Stat string
+
+// The closed vocabulary of modifiable statistics.
+const (
+	StatAttack  Stat = "attack"
+	StatDefense Stat = "defense"
+	StatSpeed   Stat = "speed"
+)
+
+// Observed is a snapshot of one visible entity.
+type Observed struct {
+	// Opaque reference accepted by other host calls.
+	Ref string
+	// Current health points.
+	HP int32
+	// Manhattan distance from the acting entity.
+	Distance int32
+	// Whether a clear line of sight holds.
+	HasLineOfSight bool
+}
+
+// World is the host simulation this surface reads and mutates.
+type World struct {
+	SelfHP   int32
+	Target   *Observed
+	Actions  []string
+	Boosted  map[Stat]bool
+	TickSeen int64
+}
+
+// Fields are lazily resolved read-only values on ctx.
+type Fields struct {
+	bt.FieldGroup
+	world *World
+}
+
+// SelfHP is the acting entity's current health points.
+func (f *Fields) SelfHP() int32 { return f.world.SelfHP }
+
+// Queries are charged, read-only host functions on ctx.
+type Queries struct {
+	bt.QueryGroup
+	world *World
+}
+
+// Observe returns a snapshot of the current target, or nil when nothing is
+// tracked or the target is no longer visible.
+func (q *Queries) Observe() *Observed { return q.world.Target }
+
+// IsBoosted reports whether the acting entity currently has a buff on stat.
+func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
+
+// Actions stage mutations that commit when the leaf returns running or success.
+type Actions struct {
+	bt.ActionGroup
+	world *World
+}
+
+// Flee stages a retreat toward the spawn anchor.
+func (a *Actions) Flee() bool {
+	a.world.Actions = append(a.world.Actions, "flee")
+	return true
+}
+
+// Boost stages a buff on stat for the acting entity.
+func (a *Actions) Boost(stat Stat) bool {
+	if a.world.Boosted == nil {
+		a.world.Boosted = map[Stat]bool{}
+	}
+	a.world.Boosted[stat] = true
+	return true
+}
+
+// NewFields resolves the field group for one leaf invocation.
+func NewFields(session *bt.LuaSession[bt.Empty, *World]) *Fields {
+	return &Fields{world: session.Env()}
+}
+
+// NewQueries resolves the query group for one leaf invocation.
+func NewQueries(session *bt.LuaSession[bt.Empty, *World]) *Queries {
+	return &Queries{world: session.Env()}
+}
+
+// NewActions resolves the action group for one leaf invocation.
+func NewActions(session *bt.LuaSession[bt.Empty, *World]) *Actions {
+	return &Actions{world: session.Env()}
+}
