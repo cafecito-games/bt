@@ -361,3 +361,88 @@ func TestGeneratedBlackboardSurfaceCommits(t *testing.T) {
 	assert.Equal(t, bt.Success, status, "the second tick sees the committed count")
 	assert.Equal(t, int32(2), blackboard.Data.Alerts)
 }
+
+// TestGeneratedRecordsBehaveLikeTables pins the semantics of lazy projection.
+// A record reaches Lua as a handle rather than a table, so field reads,
+// length, ipairs, and pairs all have to keep working, and pairs has to iterate
+// deterministically.
+func TestGeneratedRecordsBehaveLikeTables(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	source := `return function(ctx)
+	local visible = ctx.visible()
+	local nearest = visible[1]
+
+	local keys = {}
+	for key in pairs(nearest) do
+		keys[#keys + 1] = key
+	end
+
+	local counted = 0
+	for _ in ipairs(visible) do
+		counted = counted + 1
+	end
+
+	ctx.state.set("keys", table.concat(keys, ","))
+	ctx.state.set("len", #visible)
+	ctx.state.set("counted", counted)
+	ctx.state.set("ref", nearest.ref)
+	ctx.state.set("absent", tostring(nearest.nope))
+	return "success"
+end
+`
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"shape.json": []byte(`{"schema_version":1,"name":"shape","root":{"type":"lua:shape"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type: "lua:shape", APIVersion: bt.LuaLeafAPIVersion, Source: []byte(source),
+			StateKeys: []bt.MemoryKeyDeclaration{
+				{Name: "keys", Type: bt.MemoryValueTypeString},
+				{Name: "len", Type: bt.MemoryValueTypeInt64},
+				{Name: "counted", Type: bt.MemoryValueTypeInt64},
+				{Name: "ref", Type: bt.MemoryValueTypeString},
+				{Name: "absent", Type: bt.MemoryValueTypeString},
+			},
+		}}},
+	)
+	require.NoError(t, err)
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	world := &codegen.World{Visible: []codegen.Observed{{Ref: "e1", Distance: 2}, {Ref: "e2"}}}
+	blackboard := &bt.Blackboard[codegen.Squad]{}
+	status := treeSet.MustBuild("shape", bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: blackboard, Env: world, Lua: runtime,
+	})
+	require.Equal(t, bt.Success, status)
+
+	paths := blackboard.NodeStateSnapshot()
+	require.Len(t, paths, 1, "the single leaf owns one state scope")
+	var state *bt.MemoryScope
+	for path := range paths {
+		state = blackboard.NodeState(path)
+	}
+	require.NotNil(t, state)
+	assert.Equal(t, "ref,hp,distance,has_line_of_sight", stateString(t, state, "keys"),
+		"pairs iterates the record in Go declaration order")
+	assert.Equal(t, int64(2), stateInt(t, state, "len"), "# reports the list length")
+	assert.Equal(t, int64(2), stateInt(t, state, "counted"), "ipairs walks every element")
+	assert.Equal(t, "e1", stateString(t, state, "ref"))
+	assert.Equal(t, "nil", stateString(t, state, "absent"), "an unknown field reads as nil")
+}
+
+func stateString(t *testing.T, scope *bt.MemoryScope, key string) string {
+	t.Helper()
+	value, ok := scope.Get(key)
+	require.True(t, ok, "state key %q", key)
+	return value.StringValue
+}
+
+func stateInt(t *testing.T, scope *bt.MemoryScope, key string) int64 {
+	t.Helper()
+	value, ok := scope.Get(key)
+	require.True(t, ok, "state key %q", key)
+	return value.Int64Value
+}

@@ -11,6 +11,30 @@ import (
 	"github.com/cafecito-games/bt/pkg/bt"
 )
 
+// mustHandleType builds a handle type at package initialization, where a
+// malformed one is a generator bug rather than a runtime condition.
+func mustHandleType(name string, options luascript.HandleTypeOptions) *luascript.HandleType {
+	handleType, err := luascript.NewHandleType(name, options)
+	if err != nil {
+		panic("bt codegen: " + err.Error())
+	}
+	return handleType
+}
+
+// nextFieldIndex advances pairs() iteration over a fixed field order.
+func nextFieldIndex(names []string, previousKey luascript.Value) int {
+	previous, isString := previousKey.AsString()
+	if !isString {
+		return 0
+	}
+	for index, name := range names {
+		if name == previous {
+			return index + 1
+		}
+	}
+	return len(names)
+}
+
 // luaOptional projects a pointer as its value, or nil when absent.
 func luaOptional[T any](value *T, box func(T) luascript.Value) luascript.Value {
 	if value == nil {
@@ -19,27 +43,70 @@ func luaOptional[T any](value *T, box func(T) luascript.Value) luascript.Value {
 	return box(*value)
 }
 
-// luaList projects a slice as a frozen Lua array, one-indexed by Lua.
-func luaList[T any](items []T, box func(T) luascript.Value) luascript.Value {
-	values := make([]luascript.Value, 0, len(items))
-	for index := range items {
-		values = append(values, box(items[index]))
-	}
-	return luascript.FrozenList(values)
-}
-
-// luaValue projects Observed into a Lua table.
-func (value *Observed) luaValue() luascript.Value {
+// luaOptionalHandle projects a pointer as a handle, or nil when absent, so a
+// missing record reaches Lua as nil rather than a handle wrapping nothing.
+func luaOptionalHandle[T any](value *T, handleType *luascript.HandleType) luascript.Value {
 	if value == nil {
 		return luascript.Nil()
 	}
-	return luascript.FrozenTable(map[string]luascript.Value{
-		"ref":               luascript.String(string(value.Ref)),
-		"hp":                luascript.Int(int64(value.HP)),
-		"distance":          luascript.Int(int64(value.Distance)),
-		"has_line_of_sight": luascript.Bool(value.HasLineOfSight),
-	})
+	return handleType.New(value)
 }
+
+// observedField reads one projected field of Observed.
+func observedField(value *Observed, field string) luascript.Value {
+	switch field {
+	case "ref":
+		return luascript.String(string(value.Ref))
+	case "hp":
+		return luascript.Int(int64(value.HP))
+	case "distance":
+		return luascript.Int(int64(value.Distance))
+	case "has_line_of_sight":
+		return luascript.Bool(value.HasLineOfSight)
+	}
+	return luascript.Nil()
+}
+
+// observedFieldNames lists Observed's projected fields in declaration
+// order, so pairs() over it iterates deterministically.
+var observedFieldNames = []string{"ref", "hp", "distance", "has_line_of_sight"}
+
+// observedHandleType projects Observed lazily: a field is read from the Go
+// value only when Lua asks for it.
+var observedHandleType = mustHandleType("bt.Observed", luascript.HandleTypeOptions{
+	Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+		value, _ := call.Receiver().(*Observed)
+		if value == nil {
+			return luascript.Nil(), nil
+		}
+		return observedField(value, field), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		value, _ := call.Receiver().(*Observed)
+		next := nextFieldIndex(observedFieldNames, previousKey)
+		if value == nil || next >= len(observedFieldNames) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		name := observedFieldNames[next]
+		return luascript.String(name), observedField(value, name), nil
+	},
+})
+
+// observedListHandleType projects a []Observed without building a
+// table per element, so a leaf that reads one record pays for one.
+var observedListHandleType = mustHandleType("bt.Observed[]", luascript.HandleTypeOptions{
+	Len: func(call *luascript.HostCall) (int64, error) {
+		records, _ := call.Receiver().([]Observed)
+		return int64(len(records)), nil
+	},
+	IndexInt: func(call *luascript.HostCall, index int64) (luascript.Value, error) {
+		records, _ := call.Receiver().([]Observed)
+		if index < 1 || index > int64(len(records)) {
+			return luascript.Nil(), nil
+		}
+		return observedHandleType.New(&records[index-1]), nil
+	},
+})
 
 // observedFields documents Observed for generated API metadata.
 func observedFields() []bt.LuaFieldDoc {
@@ -168,10 +235,10 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Returns:      "table|nil",
 		ReturnFields: observedFields(),
 		Description:  "Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.",
-	}, luascript.FrozenTable(map[string]luascript.Value{}),
+	}, observedHandleType.New((*Observed)(nil)),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
 			result := resolve(session).Observe()
-			return result.luaValue(), nil
+			return luaOptionalHandle(result, observedHandleType), nil
 		})
 	bridge.Query("scan", bt.LuaFunctionDoc{
 		Name:        "scan",
@@ -196,10 +263,10 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Returns:      "list<table>",
 		ReturnFields: observedFields(),
 		Description:  "Visible returns every entity the acting entity can currently see, nearest first. The list is empty when nothing is visible.",
-	}, luascript.FrozenTable(map[string]luascript.Value{}),
+	}, observedListHandleType.New([]Observed(nil)),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
 			result := resolve(session).Visible()
-			return luaList(result, func(item Observed) luascript.Value { return (&item).luaValue() }), nil
+			return observedListHandleType.New(result), nil
 		})
 }
 

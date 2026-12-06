@@ -185,6 +185,18 @@ type Observed struct {
 }
 ```
 
+A record is projected **lazily**: the Go value stays in Go and a field is read
+only when Lua asks for it. A leaf that reads two fields of one entity out of
+thirty-two pays for two field reads, not thirty-two tables. It measured about
+2.5× faster and used a third of the memory even on a full sweep, which is the
+pattern lazy projection should be worst at — see
+[`projection_bench_test.go`](../examples/codegen/projection_bench_test.go).
+
+Records therefore behave like tables but are not tables. Field reads, `#`,
+`ipairs`, and `pairs` all work, and `pairs` iterates in Go declaration order.
+The one visible difference is `type()`, which reports `userdata` rather than
+`table`, so do not branch on it. Nothing in the editor types changes.
+
 A named string type with package-scope constants becomes a closed vocabulary,
 with no annotation at all:
 
@@ -504,10 +516,8 @@ surface that disagrees with its own documentation.
 
 - **parameter descriptions** — Go has no per-parameter doc comment, so
   parameters are typed but undocumented
-- **lazy projection** — records project as eager tables, which is worth
-  measuring before you expose a large record on a hot path
-- **handle types** — a host object cannot yet be passed to Lua as an opaque
-  handle
+- **host handles** — a host object cannot yet be accepted as a parameter, only
+  returned as a projected record
 
 Hand-written registration covers all of these in the meantime, and mixes freely
 with generated groups.
