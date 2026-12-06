@@ -17,7 +17,7 @@ import (
 var boxers = map[string]string{
 	"bool":    "luascript.Bool(%s)",
 	"int32":   "luascript.Int(int64(%s))",
-	"int64":   "luascript.Int(%s)",
+	"int64":   "luascript.Int(int64(%s))",
 	"float32": "luascript.Float(float64(%s))",
 	"float64": "luascript.Float(%s)",
 	"string":  "luascript.String(string(%s))",
@@ -26,6 +26,7 @@ var boxers = map[string]string{
 // decoders read one argument off a host call.
 var decoders = map[string]string{
 	"bool":    "ArgBool",
+	"int":     "ArgInt",
 	"int32":   "ArgInt",
 	"int64":   "ArgInt",
 	"float32": "ArgFloat",
@@ -37,6 +38,7 @@ var decoders = map[string]string{
 // leaf before it ever runs.
 var probes = map[string]string{
 	"bool":    "luascript.Bool(false)",
+	"int":     "luascript.Int(0)",
 	"int32":   "luascript.Int(0)",
 	"int64":   "luascript.Int(0)",
 	"float32": "luascript.Float(0)",
@@ -60,22 +62,30 @@ func Emit(surface *Surface) ([]byte, error) {
 	}
 	fmt.Fprintf(buffer, ")\n\n")
 
+	helpers := map[string]bool{}
+	body := &bytes.Buffer{}
+
 	records := append([]Record(nil), surface.Records...)
 	sort.Slice(records, func(i, j int) bool { return records[i].GoName < records[j].GoName })
 	for _, record := range records {
-		if err := emitRecordProjection(buffer, record); err != nil {
+		if err := emitRecordProjection(body, record, helpers); err != nil {
 			return nil, err
 		}
 	}
 	for _, record := range records {
-		emitRecordDoc(buffer, record)
+		emitRecordDoc(body, record)
 	}
-	emitEnums(buffer, surface.Enums)
+	emitEnums(body, surface.Enums)
 	for _, group := range surface.Groups {
-		if err := emitGroup(buffer, group); err != nil {
+		if err := emitGroup(body, group, helpers); err != nil {
 			return nil, err
 		}
 	}
+
+	// Helpers are known only after the body is rendered, so they are written
+	// between the imports and the body.
+	emitHelpers(buffer, helpers)
+	buffer.Write(body.Bytes())
 
 	formatted, err := format.Source(buffer.Bytes())
 	if err != nil {
@@ -85,13 +95,13 @@ func Emit(surface *Surface) ([]byte, error) {
 }
 
 // emitRecordProjection writes the Go struct to Lua table conversion.
-func emitRecordProjection(buffer *bytes.Buffer, record Record) error {
+func emitRecordProjection(buffer *bytes.Buffer, record Record, helpers map[string]bool) error {
 	fmt.Fprintf(buffer, "// luaValue projects %s into a Lua table.\n", record.GoName)
 	fmt.Fprintf(buffer, "func (value *%s) luaValue() luascript.Value {\n", record.GoName)
 	fmt.Fprintf(buffer, "\tif value == nil {\n\t\treturn luascript.Nil()\n\t}\n")
 	fmt.Fprintf(buffer, "\treturn luascript.FrozenTable(map[string]luascript.Value{\n")
 	for _, field := range record.Fields {
-		expression, err := boxExpression(field.Type, "value."+field.GoName)
+		expression, err := boxExpression(field.Type, "value."+field.GoName, helpers)
 		if err != nil {
 			return fmt.Errorf("%s.%s: %w", record.GoName, field.GoName, err)
 		}
@@ -135,7 +145,7 @@ func emitEnums(buffer *bytes.Buffer, enums []Enum) {
 	fmt.Fprintf(buffer, "\treturn nil\n}\n\n")
 }
 
-func emitGroup(buffer *bytes.Buffer, group Group) error {
+func emitGroup(buffer *bytes.Buffer, group Group, helpers map[string]bool) error {
 	registrar := "Register" + group.GoName
 	fmt.Fprintf(buffer, "// %s wires every %s member onto bridge. resolve supplies the\n", registrar, group.GoName)
 	fmt.Fprintf(buffer, "// group for one leaf invocation, so per-tick state stays with the session.\n")
@@ -149,7 +159,7 @@ func emitGroup(buffer *bytes.Buffer, group Group) error {
 	}
 
 	for _, member := range group.Members {
-		if err := emitMember(buffer, group, member); err != nil {
+		if err := emitMember(buffer, group, member, helpers); err != nil {
 			return err
 		}
 	}
@@ -157,7 +167,7 @@ func emitGroup(buffer *bytes.Buffer, group Group) error {
 	return nil
 }
 
-func emitMember(buffer *bytes.Buffer, group Group, member Member) error {
+func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[string]bool) error {
 	probe, err := probeExpression(member.Return.Type)
 	if err != nil {
 		return fmt.Errorf("%s.%s: %w", group.GoName, member.GoName, err)
@@ -173,7 +183,7 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member) error {
 			member.LuaName, member.LuaName, member.Return.Type.API, member.Return.Type.Nullable, member.Description, probe)
 		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[B, %s]) luascript.Value {\n", environment)
 		call := fmt.Sprintf("resolve(session).%s()", member.GoName)
-		expression, boxErr := boxExpression(member.Return.Type, "result")
+		expression, boxErr := boxExpression(member.Return.Type, "result", helpers)
 		if boxErr != nil {
 			return fmt.Errorf("%s.%s: %w", group.GoName, member.GoName, boxErr)
 		}
@@ -223,11 +233,19 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member) error {
 				local, decoder, index)
 			arguments = append(arguments, castArgument(parameter.Type, local))
 		}
-		expression, boxErr := boxExpression(member.Return.Type, "result")
+		expression, boxErr := boxExpression(member.Return.Type, "result", helpers)
 		if boxErr != nil {
 			return fmt.Errorf("%s.%s: %w", group.GoName, member.GoName, boxErr)
 		}
-		fmt.Fprintf(buffer, "\t\t\tresult := resolve(session).%s(%s)\n", member.GoName, strings.Join(arguments, ", "))
+		if member.ReturnsError {
+			// A host error aborts the call; the leaf sees it as a host failure.
+			fmt.Fprintf(buffer, "\t\t\tresult, callErr := resolve(session).%s(%s)\n",
+				member.GoName, strings.Join(arguments, ", "))
+			fmt.Fprintf(buffer, "\t\t\tif callErr != nil {\n\t\t\t\treturn luascript.Nil(), callErr\n\t\t\t}\n")
+		} else {
+			fmt.Fprintf(buffer, "\t\t\tresult := resolve(session).%s(%s)\n",
+				member.GoName, strings.Join(arguments, ", "))
+		}
 		fmt.Fprintf(buffer, "\t\t\treturn %s, nil\n\t\t})\n", expression)
 		return nil
 
@@ -237,45 +255,89 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member) error {
 }
 
 // castArgument narrows a decoded argument to the Go parameter type.
+// castArgument narrows a decoded argument to the Go parameter type. Arguments
+// arrive as int64, float64, bool, or string, so anything else is a conversion.
 func castArgument(parameterType Type, local string) string {
-	switch parameterType.API {
-	case "int32":
-		return "int32(" + local + ")"
-	case "float32":
-		return "float32(" + local + ")"
-	case "int64", "float64", "bool":
+	switch parameterType.GoName {
+	case "int64", "float64", "bool", "string":
 		return local
 	default:
-		if parameterType.GoName != "string" {
-			// A named string enum keeps its Go type.
-			return parameterType.GoName + "(" + local + ")"
-		}
-		return local
+		return parameterType.GoName + "(" + local + ")"
 	}
 }
 
-func boxExpression(valueType Type, expression string) (string, error) {
-	if valueType.Record != "" {
-		if strings.HasPrefix(valueType.API, "list<") {
-			return "", fmt.Errorf("list of records is not supported by the spike")
+// boxExpression renders a Go expression as a luascript.Value, recursing
+// through pointers and slices. It records any generated helper it needs on
+// helpers, which Emit writes into the file.
+func boxExpression(valueType Type, expression string, helpers map[string]bool) (string, error) {
+	switch {
+	case valueType.Nullable && valueType.Record != "":
+		// A nil *Record projects as nil through its own method.
+		return expression + ".luaValue()", nil
+
+	case valueType.Nullable:
+		if valueType.Element == nil {
+			return "", fmt.Errorf("nullable %s has no element type", valueType.API)
 		}
-		if valueType.Nullable {
-			return expression + ".luaValue()", nil
+		inner, err := boxExpression(*valueType.Element, "value", helpers)
+		if err != nil {
+			return "", err
 		}
+		helpers["optional"] = true
+		return fmt.Sprintf("luaOptional(%s, func(value %s) luascript.Value { return %s })",
+			expression, valueType.Element.GoName, inner), nil
+
+	case strings.HasPrefix(valueType.API, "list<"):
+		if valueType.Element == nil {
+			return "", fmt.Errorf("%s has no element type", valueType.API)
+		}
+		inner, err := boxExpression(*valueType.Element, "item", helpers)
+		if err != nil {
+			return "", err
+		}
+		helpers["list"] = true
+		return fmt.Sprintf("luaList(%s, func(item %s) luascript.Value { return %s })",
+			expression, valueType.Element.GoName, inner), nil
+
+	case valueType.Record != "":
 		return "(&" + expression + ").luaValue()", nil
+
+	default:
+		boxer, known := boxers[valueType.API]
+		if !known {
+			// A named string enum boxes as its underlying string.
+			return fmt.Sprintf("luascript.String(string(%s))", expression), nil
+		}
+		return fmt.Sprintf(boxer, expression), nil
 	}
-	if valueType.Nullable {
-		return "", fmt.Errorf("nullable scalar %s is not supported by the spike", valueType.API)
+}
+
+// emitHelpers writes the conversion helpers the surface actually used, so an
+// unused one never lands in the generated file.
+func emitHelpers(buffer *bytes.Buffer, helpers map[string]bool) {
+	if helpers["optional"] {
+		fmt.Fprintf(buffer, `// luaOptional projects a pointer as its value, or nil when absent.
+func luaOptional[T any](value *T, box func(T) luascript.Value) luascript.Value {
+	if value == nil {
+		return luascript.Nil()
 	}
-	if strings.HasPrefix(valueType.API, "list<") {
-		return "", fmt.Errorf("list of %s is not supported by the spike", valueType.API)
+	return box(*value)
+}
+
+`)
 	}
-	boxer, known := boxers[valueType.API]
-	if !known {
-		// A named string enum boxes as its underlying string.
-		return fmt.Sprintf("luascript.String(string(%s))", expression), nil
+	if helpers["list"] {
+		fmt.Fprintf(buffer, `// luaList projects a slice as a frozen Lua array, one-indexed by Lua.
+func luaList[T any](items []T, box func(T) luascript.Value) luascript.Value {
+	values := make([]luascript.Value, 0, len(items))
+	for index := range items {
+		values = append(values, box(items[index]))
 	}
-	return fmt.Sprintf(boxer, expression), nil
+	return luascript.FrozenList(values)
+}
+
+`)
+	}
 }
 
 func probeExpression(valueType Type) (string, error) {

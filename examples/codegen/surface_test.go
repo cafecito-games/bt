@@ -24,6 +24,9 @@ import (
 //go:embed lua/guard.lua
 var guardLeaf []byte
 
+//go:embed lua/scout.lua
+var scoutLeaf []byte
+
 // updateGolden rewrites the committed editor definitions instead of asserting
 // them, matching the convention in pkg/bt. `go generate ./examples/codegen`
 // runs this test with the flag set.
@@ -187,4 +190,86 @@ func TestStagedActionsHonorCommitSemantics(t *testing.T) {
 		})
 		assert.Equal(t, testCase.expected, world.Actions, testCase.reason)
 	}
+}
+
+// TestGeneratedSurfaceProjectsListsAndOptionals exercises the type shapes the
+// generator grew beyond scalars: a list of records, a plain int, a nullable
+// integer, and a host call that returns an error.
+func TestGeneratedSurfaceProjectsListsAndOptionals(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"scout.json": []byte(
+			`{"schema_version":1,"name":"scout","root":{"type":"lua:scout"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type:       "lua:scout",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     scoutLeaf,
+			SourceName: "lua/scout.lua",
+			StateKeys: []bt.MemoryKeyDeclaration{
+				{Name: "nearest_ref", Type: bt.MemoryValueTypeString},
+				{Name: "nearest_gap", Type: bt.MemoryValueTypeInt64},
+				{Name: "squad", Type: bt.MemoryValueTypeInt64},
+			},
+		}}},
+	)
+	require.NoError(t, err)
+
+	root := treeSet.MustBuild("scout", bt.Empty{})
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	tick := func(world *codegen.World) bt.Status {
+		return root.Tick(&bt.Tick[bt.Empty, *codegen.World]{
+			Number: 7, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: world, Lua: runtime,
+		})
+	}
+
+	// An empty slice reaches Lua as an empty table, not nil.
+	assert.Equal(t, bt.Failure, tick(&codegen.World{SelfHP: 100}))
+
+	// A populated list projects every record, and a nil *int64 reaches Lua as nil.
+	world := &codegen.World{
+		SelfHP:    100,
+		SquadSize: 4,
+		Visible: []codegen.Observed{
+			{Ref: "e1", HP: 50, Distance: 2, HasLineOfSight: true},
+			{Ref: "e2", HP: 10, Distance: 9},
+		},
+	}
+	assert.Equal(t, bt.Running, tick(world), "a nil last order tick keeps the leaf running")
+
+	// A non-nil pointer projects its value.
+	issued := int64(3)
+	world.LastOrderTick = &issued
+	assert.Equal(t, bt.Success, tick(world))
+}
+
+// TestGeneratedHostErrorFaultsTheLeaf shows a Go error returned by a host
+// method stopping the leaf rather than reaching Lua as a value.
+func TestGeneratedHostErrorFaultsTheLeaf(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"ask.json": []byte(`{"schema_version":1,"name":"ask","root":{"type":"lua:ask"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type:       "lua:ask",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tctx.distance(\"ghost\")\n\treturn \"success\"\nend\n"),
+		}}},
+	)
+	require.NoError(t, err)
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	status := treeSet.MustBuild("ask", bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: &codegen.World{}, Lua: runtime,
+	})
+	assert.Equal(t, bt.Failure, status, "a host error faults the leaf instead of returning a value")
 }

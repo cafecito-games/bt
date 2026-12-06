@@ -5,7 +5,11 @@
 // `go generate ./examples/codegen` to regenerate the bridge registration.
 package codegen
 
-import "github.com/cafecito-games/bt/pkg/bt"
+import (
+	"fmt"
+
+	"github.com/cafecito-games/bt/pkg/bt"
+)
 
 //go:generate go run ../../cmd/bt codegen . --out surface_gen.go
 //go:generate go test . -run TestCommittedDefinitionsAreCurrent -update-golden
@@ -34,11 +38,17 @@ type Observed struct {
 
 // World is the host simulation this surface reads and mutates.
 type World struct {
-	SelfHP   int32
-	Target   *Observed
-	Actions  []string
-	Boosted  map[Stat]bool
-	TickSeen int64
+	SelfHP  int32
+	Target  *Observed
+	Actions []string
+	Boosted map[Stat]bool
+	// Visible is every entity in range, nearest first.
+	Visible []Observed
+	// SquadSize counts the allies sharing a squad.
+	SquadSize int
+	// LastOrderTick is nil until an order is issued.
+	LastOrderTick *int64
+	TickSeen      int64
 }
 
 // Fields are lazily resolved read-only values on ctx.
@@ -62,6 +72,28 @@ func (q *Queries) Observe() *Observed { return q.world.Target }
 
 // IsBoosted reports whether the acting entity currently has a buff on stat.
 func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
+
+// Visible returns every entity the acting entity can currently see, nearest
+// first. The list is empty when nothing is visible.
+func (q *Queries) Visible() []Observed { return q.world.Visible }
+
+// SquadSize reports how many allies share the acting entity's squad.
+func (q *Queries) SquadSize() int { return q.world.SquadSize }
+
+// LastOrderTick reports the tick an order was last issued on, or nil when the
+// acting entity has never been given one.
+func (q *Queries) LastOrderTick() *int64 { return q.world.LastOrderTick }
+
+// Distance reports the gap between the acting entity and ref, and fails when
+// ref names an entity that is not visible.
+func (q *Queries) Distance(ref string) (int32, error) {
+	for index := range q.world.Visible {
+		if q.world.Visible[index].Ref == ref {
+			return q.world.Visible[index].Distance, nil
+		}
+	}
+	return 0, fmt.Errorf("entity %q is not visible", ref)
+}
 
 // Actions stage mutations that commit when the leaf returns running or success.
 // It deliberately holds no *World: an action reaches the world only through its

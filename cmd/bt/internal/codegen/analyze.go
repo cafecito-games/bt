@@ -28,10 +28,20 @@ var markerKinds = map[string]Kind{
 }
 
 // scalarAPITypes maps Go basic types onto the bt API type vocabulary.
+// Every Go integer kind here converts to int64 without loss, which is what a
+// Lua integer is. uint, uint64, and uintptr are deliberately absent: their
+// upper range cannot round-trip, and silently truncating a host value is worse
+// than refusing to generate for it.
 var scalarAPITypes = map[types.BasicKind]string{
 	types.Bool:    "bool",
+	types.Int:     "int64",
+	types.Int8:    "int32",
+	types.Int16:   "int32",
 	types.Int32:   "int32",
 	types.Int64:   "int64",
+	types.Uint8:   "int32",
+	types.Uint16:  "int32",
+	types.Uint32:  "int64",
 	types.Float32: "float32",
 	types.Float64: "float64",
 	types.String:  "string",
@@ -405,13 +415,32 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 		)
 	}
 
-	if signature.Results().Len() != 1 {
+	results := signature.Results()
+	if results.Len() == 2 {
+		if !isErrorType(results.At(1).Type()) {
+			return nil, fmt.Errorf(
+				"bt codegen: %s returns two values and the second is %s; only a trailing error may "+
+					"accompany the value a Lua surface member returns",
+				docKey, results.At(1).Type().String(),
+			)
+		}
+		if kind == KindField {
+			return nil, fmt.Errorf(
+				"bt codegen: field %s returns an error, but a field is read without a call and has no "+
+					"way to report one; move it to a QueryGroup",
+				docKey,
+			)
+		}
+		member.ReturnsError = true
+	}
+	if results.Len() == 0 || results.Len() > 2 {
 		return nil, fmt.Errorf(
-			"bt codegen: %s returns %d values; a Lua surface member must return exactly one",
-			docKey, signature.Results().Len(),
+			"bt codegen: %s returns %d values; a Lua surface member returns one value, optionally "+
+				"followed by an error",
+			docKey, results.Len(),
 		)
 	}
-	resolved, err := a.resolveType(signature.Results().At(0).Type(), docKey+" result")
+	resolved, err := a.resolveType(results.At(0).Type(), docKey+" result")
 	if err != nil {
 		return nil, err
 	}
@@ -427,8 +456,10 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 		if err != nil {
 			return Type{}, err
 		}
+		element := inner
 		inner.Nullable = true
 		inner.GoName = "*" + inner.GoName
+		inner.Element = &element
 		return inner, nil
 	}
 	if slice, isSlice := goType.(*types.Slice); isSlice {
@@ -437,9 +468,10 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 			return Type{}, err
 		}
 		return Type{
-			API:    "list<" + element.API + ">",
-			GoName: "[]" + element.GoName,
-			Record: element.Record,
+			API:     "list<" + element.API + ">",
+			GoName:  "[]" + element.GoName,
+			Record:  element.Record,
+			Element: &element,
 		}, nil
 	}
 
@@ -481,6 +513,15 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 	default:
 		return Type{}, a.unsupportedType(goType, context)
 	}
+}
+
+// isErrorType reports whether target is the builtin error interface.
+func isErrorType(target types.Type) bool {
+	named, isNamed := target.(*types.Named)
+	if !isNamed {
+		return false
+	}
+	return named.Obj().Pkg() == nil && named.Obj().Name() == "error"
 }
 
 func (a *analyzer) unsupportedType(goType types.Type, context string) error {

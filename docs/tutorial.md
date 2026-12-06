@@ -144,11 +144,18 @@ is an editor error.
 | In Go | On the Lua side |
 |---|---|
 | `SelfHP` | `self_hp` |
-| `int32`, `int64` | `integer` |
+| `int`, `int8`…`int64`, `uint8`…`uint32` | `integer` |
 | `float32`, `float64` | `number` |
 | `*Observed` | `Observed \| nil` |
+| `*int64` | `integer \| nil` |
+| `[]Observed` | `Observed[]`, one-indexed |
 | `Stat` (named string + constants) | `"attack" \| "defense" \| "speed"` |
+| `(int32, error)` | `integer`; a non-nil error faults the leaf |
 | doc comment | hover documentation |
+
+`uint`, `uint64`, and `uintptr` are refused: their upper range cannot
+round-trip through a Lua integer, and silently truncating a host value is worse
+than refusing to generate for it.
 
 `//bt:name other_name` overrides a name camel-to-snake cannot produce. It is
 the only directive, and most surfaces never need it.
@@ -427,13 +434,12 @@ surface that disagrees with its own documentation.
 
 `bt codegen` is new. Today it does not support:
 
-- **lists of records** — `[]Observed` is refused; a single record and lists of
-  scalars are fine
-- **nullable scalars** — `*int32` is refused; `*Observed` is fine
 - **parameter descriptions** — Go has no per-parameter doc comment, so
   parameters are typed but undocumented
 - **lazy projection** — records project as eager tables, which is worth
   measuring before you expose a large record on a hot path
+- **handle types** — a host object cannot yet be passed to Lua as an opaque
+  handle
 
 Hand-written registration covers all of these in the meantime, and mixes freely
 with generated groups.

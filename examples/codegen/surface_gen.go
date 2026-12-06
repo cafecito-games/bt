@@ -11,6 +11,23 @@ import (
 	"github.com/cafecito-games/bt/pkg/bt"
 )
 
+// luaOptional projects a pointer as its value, or nil when absent.
+func luaOptional[T any](value *T, box func(T) luascript.Value) luascript.Value {
+	if value == nil {
+		return luascript.Nil()
+	}
+	return box(*value)
+}
+
+// luaList projects a slice as a frozen Lua array, one-indexed by Lua.
+func luaList[T any](items []T, box func(T) luascript.Value) luascript.Value {
+	values := make([]luascript.Value, 0, len(items))
+	for index := range items {
+		values = append(values, box(items[index]))
+	}
+	return luascript.FrozenList(values)
+}
+
 // luaValue projects Observed into a Lua table.
 func (value *Observed) luaValue() luascript.Value {
 	if value == nil {
@@ -93,6 +110,25 @@ func RegisterFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSe
 // RegisterQueries wires every Queries member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
 func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Queries) {
+	bridge.Query("distance", bt.LuaFunctionDoc{
+		Name: "distance",
+		Parameters: []bt.LuaFunctionParamDoc{
+			{Name: "ref", Type: "string", Optional: false, Description: ""},
+		},
+		Returns:     "int32",
+		Description: "Distance reports the gap between the acting entity and ref, and fails when ref names an entity that is not visible.",
+	}, luascript.Int(0),
+		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+			arg0, err := call.ArgString(0)
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			result, callErr := resolve(session).Distance(arg0)
+			if callErr != nil {
+				return luascript.Nil(), callErr
+			}
+			return luascript.Int(int64(result)), nil
+		})
 	bridge.Query("is_boosted", bt.LuaFunctionDoc{
 		Name: "is_boosted",
 		Parameters: []bt.LuaFunctionParamDoc{
@@ -109,6 +145,15 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			result := resolve(session).IsBoosted(Stat(arg0))
 			return luascript.Bool(result), nil
 		})
+	bridge.Query("last_order_tick", bt.LuaFunctionDoc{
+		Name:        "last_order_tick",
+		Returns:     "int64|nil",
+		Description: "LastOrderTick reports the tick an order was last issued on, or nil when the acting entity has never been given one.",
+	}, luascript.Int(0),
+		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+			result := resolve(session).LastOrderTick()
+			return luaOptional(result, func(value int64) luascript.Value { return luascript.Int(int64(value)) }), nil
+		})
 	bridge.Query("observe", bt.LuaFunctionDoc{
 		Name:         "observe",
 		Returns:      "table|nil",
@@ -118,5 +163,24 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
 			result := resolve(session).Observe()
 			return result.luaValue(), nil
+		})
+	bridge.Query("squad_size", bt.LuaFunctionDoc{
+		Name:        "squad_size",
+		Returns:     "int64",
+		Description: "SquadSize reports how many allies share the acting entity's squad.",
+	}, luascript.Int(0),
+		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+			result := resolve(session).SquadSize()
+			return luascript.Int(int64(result)), nil
+		})
+	bridge.Query("visible", bt.LuaFunctionDoc{
+		Name:         "visible",
+		Returns:      "list<table>",
+		ReturnFields: observedFields(),
+		Description:  "Visible returns every entity the acting entity can currently see, nearest first. The list is empty when nothing is visible.",
+	}, luascript.FrozenTable(map[string]luascript.Value{}),
+		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+			result := resolve(session).Visible()
+			return luaList(result, func(item Observed) luascript.Value { return (&item).luaValue() }), nil
 		})
 }

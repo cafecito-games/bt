@@ -37,6 +37,9 @@ type Member struct {
 	Description string
 	Params      []Param
 	Return      Value
+	// ReturnsError is set when the method returns a trailing error, which the
+	// generated wrapper surfaces to Lua as a host call failure.
+	ReturnsError bool
 	// Stages is set when the method takes a bt.Intents parameter. The parameter
 	// is supplied by generated code and never appears in the Lua signature.
 	Stages bool
@@ -68,6 +71,9 @@ type Type struct {
 	Record string
 	// Enum marks a named string type with a closed constant vocabulary.
 	Enum bool
+	// Element is the element type of a slice, or the pointed-to type of a
+	// pointer, so conversions can recurse into it.
+	Element *Type
 }
 
 // Record is a struct type projected into a Lua table.
