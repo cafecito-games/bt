@@ -273,3 +273,38 @@ func TestGeneratedHostErrorFaultsTheLeaf(t *testing.T) {
 	})
 	assert.Equal(t, bt.Failure, status, "a host error faults the leaf instead of returning a value")
 }
+
+// TestGeneratedBudgetChargesTheLeaf shows a host method metering its own cost.
+// Without this, a leaf could call an expensive host function without bound
+// inside its per-tick execution budget.
+func TestGeneratedBudgetChargesTheLeaf(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"sweep.json": []byte(`{"schema_version":1,"name":"sweep","root":{"type":"lua:sweep"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type:       "lua:sweep",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tfor _ = 1, 4 do\n\t\tctx.scan()\n\tend\n\treturn \"success\"\nend\n"),
+		}}},
+	)
+	require.NoError(t, err)
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	// Eight entities charge 16,000 units, over the 10,000 per-call ceiling.
+	crowded := make([]codegen.Observed, 8)
+	status := treeSet.MustBuild("sweep", bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: &codegen.World{Visible: crowded}, Lua: runtime,
+	})
+	assert.Equal(t, bt.Failure, status, "charged work should exhaust the budget and fault the leaf")
+
+	// The same leaf against an empty world charges nothing and completes.
+	status = treeSet.MustBuild("sweep", bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: &codegen.World{}, Lua: runtime,
+	})
+	assert.Equal(t, bt.Success, status, "an uncharged sweep stays within budget")
+}

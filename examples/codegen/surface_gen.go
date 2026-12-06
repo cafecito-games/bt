@@ -145,6 +145,15 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			result := resolve(session).IsBoosted(Stat(arg0))
 			return luascript.Bool(result), nil
 		})
+	bridge.Query("is_cancelled", bt.LuaFunctionDoc{
+		Name:        "is_cancelled",
+		Returns:     "bool",
+		Description: "IsCancelled reports whether the host has asked the current tick to stop early, so a long survey can abandon its remaining work.",
+	}, luascript.Bool(false),
+		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+			result := resolve(session).IsCancelled(call.Context())
+			return luascript.Bool(result), nil
+		})
 	bridge.Query("last_order_tick", bt.LuaFunctionDoc{
 		Name:        "last_order_tick",
 		Returns:     "int64|nil",
@@ -163,6 +172,15 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
 			result := resolve(session).Observe()
 			return result.luaValue(), nil
+		})
+	bridge.Query("scan", bt.LuaFunctionDoc{
+		Name:        "scan",
+		Returns:     "int32",
+		Description: "Scan sweeps every visible entity and charges the leaf for the work, so a leaf cannot sweep without bound inside its per-tick budget.",
+	}, luascript.Int(0),
+		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+			result := resolve(session).Scan(bt.CallBudget(call))
+			return luascript.Int(int64(result)), nil
 		})
 	bridge.Query("squad_size", bt.LuaFunctionDoc{
 		Name:        "squad_size",

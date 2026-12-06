@@ -108,6 +108,33 @@ Because the handle names the environment, registration for that group is
 generic only over the blackboard: `RegisterActions[B any](bridge
 *bt.LuaBridge[B, *World], ...)`.
 
+### Generated handles
+
+`bt.Intents` is one of three handles the generator supplies. None appears in
+the Lua signature, and all must come before the parameters a leaf passes:
+
+| Handle | For | Available on |
+|---|---|---|
+| `bt.Intents[E]` | staging host mutations | actions (required) |
+| `bt.Budget` | charging the leaf's quotas | queries, actions |
+| `context.Context` | cancellation | queries, actions |
+
+Charge when a method does materially more work than a field read. The bridge
+charges a fixed cost per host call, so without this a leaf can call something
+expensive without bound inside its per-tick budget:
+
+```go
+// Scan sweeps every visible entity and charges the leaf for the work.
+func (q *Queries) Scan(budget bt.Budget) int32 {
+	budget.ChargeExecution(uint64(len(q.world.Visible)) * scanCostPerEntity)
+	return int32(len(q.world.Visible))
+}
+```
+
+Exhausting a budget faults the leaf, which rolls back everything it staged.
+A field is resolved without a host call, so it can take neither handle and the
+generator says so.
+
 Structs you return become records with their own editor class, and their field
 comments become field documentation:
 
@@ -429,6 +456,8 @@ surface that disagrees with its own documentation.
 | An action that takes no `bt.Intents` | It could only mutate directly, surviving a failure return and a fault |
 | An action group holding the environment | Same reason: it leaves a route around staging |
 | One action group staging against two environments | A group serves one host environment |
+| A generated handle after a Lua parameter | The Lua signature would depend on where the handle sits |
+| `bt.Budget` or `context.Context` on a field | A field is resolved without a host call, so it has neither |
 
 ## Current limits
 

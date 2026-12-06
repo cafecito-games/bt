@@ -39,8 +39,10 @@
 ---@field state BT.State Host-owned typed memory private to this node instance, declared by the leaf's state_keys.
 ---@field distance fun(ref: string): integer Distance reports the gap between the acting entity and ref, and fails when ref names an entity that is not visible.
 ---@field is_boosted fun(stat: BT.Stat): boolean IsBoosted reports whether the acting entity currently has a buff on stat.
+---@field is_cancelled fun(): boolean IsCancelled reports whether the host has asked the current tick to stop early, so a long survey can abandon its remaining work.
 ---@field last_order_tick fun(): integer | nil LastOrderTick reports the tick an order was last issued on, or nil when the acting entity has never been given one.
 ---@field observe fun(): BT.ObserveResult | nil Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
+---@field scan fun(): integer Scan sweeps every visible entity and charges the leaf for the work, so a leaf cannot sweep without bound inside its per-tick budget.
 ---@field squad_size fun(): integer SquadSize reports how many allies share the acting entity's squad.
 ---@field visible fun(): BT.VisibleResult[] Visible returns every entity the acting entity can currently see, nearest first. The list is empty when nothing is visible.
 ---@field boost fun(stat: BT.Stat): boolean Boost stages a buff on stat for the acting entity.

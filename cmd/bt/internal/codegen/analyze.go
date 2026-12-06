@@ -16,6 +16,9 @@ import (
 
 const markerPackagePath = "github.com/cafecito-games/bt/pkg/bt"
 
+// budgetTypeName is the quota charging handle a generated member may receive.
+const budgetTypeName = "Budget"
+
 // intentsTypeName is the staging handle a generated action method receives.
 // Mutating the host environment directly would escape the engine's commit
 // semantics, so an action stages through this instead.
@@ -241,6 +244,29 @@ func (a *analyzer) intentsEnvType(parameter types.Type) (types.Type, bool) {
 	return arguments.At(0), true
 }
 
+// injectionFor reports the handle the generator supplies for a parameter, and
+// the environment type when that handle is bt.Intents.
+func (a *analyzer) injectionFor(parameter types.Type) (Injection, types.Type) {
+	if envType, isIntents := a.intentsEnvType(parameter); isIntents {
+		return InjectIntents, envType
+	}
+	named, isNamed := parameter.(*types.Named)
+	if !isNamed {
+		return InjectNone, nil
+	}
+	object := named.Obj()
+	if object.Pkg() == nil {
+		return InjectNone, nil
+	}
+	switch {
+	case object.Pkg().Path() == markerPackagePath && object.Name() == budgetTypeName:
+		return InjectBudget, nil
+	case object.Pkg().Path() == "context" && object.Name() == "Context":
+		return InjectContext, nil
+	}
+	return InjectNone, nil
+}
+
 // goTypeSource renders a type as Go source for the generated file, recording
 // any package it needs to import. The generated file lives in the analyzed
 // package, so types declared there need no qualifier.
@@ -358,38 +384,54 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 		member.Description = stripDirectives(description)
 	}
 
-	if kind == KindField && signature.Params().Len() != 0 {
-		return nil, fmt.Errorf(
-			"bt codegen: field group method %s takes parameters; fields are read without a call, "+
-				"so move it to a QueryGroup",
-			docKey,
-		)
-	}
-
+	seen := map[Injection]bool{}
+	sawLuaParam := false
 	for index := range signature.Params().Len() {
 		parameter := signature.Params().At(index)
 		if signature.Variadic() && index == signature.Params().Len()-1 {
 			return nil, fmt.Errorf("bt codegen: %s is variadic, which the Lua bridge cannot express", docKey)
 		}
-		if envType, isIntents := a.intentsEnvType(parameter.Type()); isIntents {
-			if kind != KindAction {
+		if injection, envType := a.injectionFor(parameter.Type()); injection != InjectNone {
+			if sawLuaParam {
 				return nil, fmt.Errorf(
-					"bt codegen: %s group method %s takes bt.Intents, but only an action group may stage "+
-						"host mutations; move it to an ActionGroup",
-					kind, docKey,
+					"bt codegen: %s takes the generated %s handle after a parameter Lua supplies; every "+
+						"generated handle must come first, so the Lua signature is the parameters that follow",
+					docKey, injection,
 				)
 			}
-			if index != 0 {
+			if injection == InjectIntents {
+				if kind != KindAction {
+					return nil, fmt.Errorf(
+						"bt codegen: %s group method %s takes bt.Intents, but only an action group may "+
+							"stage host mutations; move it to an ActionGroup",
+						kind, docKey,
+					)
+				}
+				member.Stages = true
+				a.methodEnvTypes[typeName+"."+method.Name()] = envType
+			}
+			if injection == InjectBudget && kind == KindField {
 				return nil, fmt.Errorf(
-					"bt codegen: %s takes bt.Intents as parameter %d; it must come first, so the Lua "+
-						"signature is the parameters that follow",
-					docKey, index+1,
+					"bt codegen: field %s takes bt.Budget, but a field is resolved without a host call "+
+						"and cannot charge; move it to a QueryGroup",
+					docKey,
 				)
 			}
-			member.Stages = true
-			a.methodEnvTypes[typeName+"."+method.Name()] = envType
+			if injection == InjectContext && kind == KindField {
+				return nil, fmt.Errorf(
+					"bt codegen: field %s takes a context.Context, but a field is resolved without a host "+
+						"call and has none; move it to a QueryGroup",
+					docKey,
+				)
+			}
+			if seen[injection] {
+				return nil, fmt.Errorf("bt codegen: %s takes the %s handle twice", docKey, injection)
+			}
+			seen[injection] = true
+			member.Params = append(member.Params, Param{GoName: parameter.Name(), Inject: injection})
 			continue
 		}
+		sawLuaParam = true
 		resolved, err := a.resolveType(parameter.Type(), docKey+" parameter "+parameter.Name())
 		if err != nil {
 			return nil, err
@@ -404,6 +446,18 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 			Description: a.docs[docKey+"#"+parameter.Name()],
 			Type:        resolved,
 		})
+	}
+
+	if kind == KindField {
+		for _, parameter := range member.Params {
+			if parameter.Inject == InjectNone {
+				return nil, fmt.Errorf(
+					"bt codegen: field group method %s takes parameters; fields are read without a call, "+
+						"so move it to a QueryGroup",
+					docKey,
+				)
+			}
+		}
 	}
 
 	if kind == KindAction && !member.Stages {

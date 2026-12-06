@@ -34,6 +34,26 @@ var decoders = map[string]string{
 	"string":  "ArgString",
 }
 
+// injectedArguments are the expressions generated code passes for each handle
+// the generator supplies.
+var injectedArguments = map[Injection]string{
+	InjectContext: "call.Context()",
+	InjectIntents: "bt.SessionIntents(session)",
+	InjectBudget:  "bt.CallBudget(call)",
+}
+
+// luaVisibleParams returns the parameters a leaf actually passes, dropping the
+// handles the generator supplies.
+func luaVisibleParams(member Member) []Param {
+	visible := make([]Param, 0, len(member.Params))
+	for _, parameter := range member.Params {
+		if parameter.Inject == InjectNone {
+			visible = append(visible, parameter)
+		}
+	}
+	return visible
+}
+
 // probes are the compile-time probe values the bridge uses to type-check a
 // leaf before it ever runs.
 var probes = map[string]string{
@@ -199,9 +219,9 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 		}
 		fmt.Fprintf(buffer, "\tbridge.%s(%q, %s{\n", register, member.LuaName, docType)
 		fmt.Fprintf(buffer, "\t\tName: %q,\n", member.LuaName)
-		if len(member.Params) > 0 {
+		if luaParams := luaVisibleParams(member); len(luaParams) > 0 {
 			fmt.Fprintf(buffer, "\t\tParameters: []bt.LuaFunctionParamDoc{\n")
-			for _, parameter := range member.Params {
+			for _, parameter := range luaParams {
 				fmt.Fprintf(buffer, "\t\t\t{Name: %q, Type: %q, Optional: %t, Description: %q},\n",
 					parameter.LuaName, parameter.Type.API, parameter.Type.Nullable, parameter.Description)
 			}
@@ -214,11 +234,13 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 		fmt.Fprintf(buffer, "\t\tDescription: %q,\n\t}, %s,\n", member.Description, probe)
 		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[B, %s], call *bt.HostCall) (luascript.Value, error) {\n", environment)
 
-		arguments := make([]string, 0, len(member.Params)+1)
-		if member.Stages {
-			arguments = append(arguments, "bt.SessionIntents(session)")
-		}
-		for index, parameter := range member.Params {
+		arguments := make([]string, 0, len(member.Params))
+		luaIndex := 0
+		for _, parameter := range member.Params {
+			if supplied, isInjected := injectedArguments[parameter.Inject]; isInjected {
+				arguments = append(arguments, supplied)
+				continue
+			}
 			decoder, known := decoders[parameter.Type.API]
 			if !known {
 				if !parameter.Type.Enum {
@@ -228,10 +250,11 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 				// A named string enum arrives as a Lua string.
 				decoder = "ArgString"
 			}
-			local := "arg" + strconv.Itoa(index)
+			local := "arg" + strconv.Itoa(luaIndex)
 			fmt.Fprintf(buffer, "\t\t\t%s, err := call.%s(%d)\n\t\t\tif err != nil {\n\t\t\t\treturn luascript.Nil(), err\n\t\t\t}\n",
-				local, decoder, index)
+				local, decoder, luaIndex)
 			arguments = append(arguments, castArgument(parameter.Type, local))
+			luaIndex++
 		}
 		expression, boxErr := boxExpression(member.Return.Type, "result", helpers)
 		if boxErr != nil {

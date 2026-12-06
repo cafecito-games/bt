@@ -6,10 +6,16 @@
 package codegen
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/cafecito-games/bt/pkg/bt"
 )
+
+// scanCostPerEntity is what one entity of a Scan sweep costs the leaf's
+// execution budget. Eight entities exceed the default per-call ceiling, so a
+// crowded sweep faults rather than running free.
+const scanCostPerEntity = 2_000
 
 //go:generate go run ../../cmd/bt codegen . --out surface_gen.go
 //go:generate go test . -run TestCommittedDefinitionsAreCurrent -update-golden
@@ -79,6 +85,17 @@ func (q *Queries) Visible() []Observed { return q.world.Visible }
 
 // SquadSize reports how many allies share the acting entity's squad.
 func (q *Queries) SquadSize() int { return q.world.SquadSize }
+
+// Scan sweeps every visible entity and charges the leaf for the work, so a
+// leaf cannot sweep without bound inside its per-tick budget.
+func (q *Queries) Scan(budget bt.Budget) int32 {
+	budget.ChargeExecution(uint64(len(q.world.Visible)) * scanCostPerEntity)
+	return int32(len(q.world.Visible))
+}
+
+// IsCancelled reports whether the host has asked the current tick to stop
+// early, so a long survey can abandon its remaining work.
+func (q *Queries) IsCancelled(ctx context.Context) bool { return ctx.Err() != nil }
 
 // LastOrderTick reports the tick an order was last issued on, or nil when the
 // acting entity has never been given one.

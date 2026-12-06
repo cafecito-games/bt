@@ -67,3 +67,19 @@ func TestAnalyzeRejectsActionGroupHoldingTheEnvironment(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "holds the host environment")
 }
+
+func TestAnalyzeRejectsHandleAfterLuaParameter(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/handleorder", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must come first")
+}
+
+func TestAnalyzeRejectsChargingFromAField(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/fieldbudget", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot charge")
+}

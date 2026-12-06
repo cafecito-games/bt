@@ -40,10 +40,25 @@ type Member struct {
 	// ReturnsError is set when the method returns a trailing error, which the
 	// generated wrapper surfaces to Lua as a host call failure.
 	ReturnsError bool
-	// Stages is set when the method takes a bt.Intents parameter. The parameter
-	// is supplied by generated code and never appears in the Lua signature.
+	// Stages is set when the method takes a bt.Intents parameter, which an
+	// action must and nothing else may.
 	Stages bool
 }
+
+// Injection names a parameter the generator supplies rather than decoding from
+// Lua, so it never appears in the Lua signature.
+type Injection string
+
+const (
+	// InjectNone marks an ordinary parameter decoded from the Lua call.
+	InjectNone Injection = ""
+	// InjectContext supplies the host call's context.Context.
+	InjectContext Injection = "context"
+	// InjectIntents supplies the staging handle for host mutations.
+	InjectIntents Injection = "intents"
+	// InjectBudget supplies the quota charging handle.
+	InjectBudget Injection = "budget"
+)
 
 // Param is one method parameter.
 type Param struct {
@@ -51,6 +66,9 @@ type Param struct {
 	LuaName     string
 	Description string
 	Type        Type
+	// Inject names the handle the generator supplies for this parameter, or
+	// InjectNone when the value is decoded from the Lua call.
+	Inject Injection
 }
 
 // Value is a method result.
