@@ -22,10 +22,21 @@ the hover text a designer sees.** There is no second place to update.
 
 ## Before you start
 
-- Go 1.26+
-- [`lua-language-server`](https://luals.github.io) — `brew install lua-language-server`
-- The `luascript` CLI — `brew install cafecito-games/tap/luascript`
-- This repo's CLI — `go build -o bt ./cmd/bt`, or `go run ./cmd/bt` as below
+```sh
+brew install cafecito-games/tap/bt
+brew install cafecito-games/tap/luascript
+brew install lua-language-server
+```
+
+Plus Go 1.26+ for the generator, which reads your package's source.
+
+> **Version note.** `bt codegen` and `bt describe --definitions` landed after
+> v0.1.0. Check with `bt --help`; if your release predates them, run the CLI
+> from a checkout with `go run ./cmd/bt` until the next release. Everything
+> else in this tutorial works on v0.1.0.
+
+Commands below are written as `go run ./cmd/bt` so you can follow along inside
+this repository. In your own project, substitute the installed `bt`.
 
 ## Step 1 — Declare the surface as plain Go
 
@@ -109,6 +120,12 @@ go run ./cmd/bt codegen ./examples/codegen --out surface_gen.go
 
 ```
 ok: wrote examples/codegen/surface_gen.go (3 group(s), 5 member(s), 1 record(s), 1 enum(s))
+```
+
+In your own project that is just:
+
+```sh
+bt codegen . --out surface_gen.go
 ```
 
 Wire it into the package so nobody has to remember the command:
@@ -300,13 +317,13 @@ three checks are cheap:
 
 ```sh
 # The generated bridge matches the Go source.
-go generate ./examples/codegen && git diff --exit-code
+go generate ./... && git diff --exit-code
 
 # The leaves type-check against the generated definitions.
 lua-language-server --check examples/codegen --checklevel=Information
 
 # The trees and leaves compile.
-go run ./cmd/bt check --lua-dir <your-lua-dir> <your-tree.json>
+bt check --lua-dir <your-lua-dir> <your-tree.json>
 ```
 
 This repo does the first as a Go test instead, which keeps it inside

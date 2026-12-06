@@ -379,6 +379,8 @@ command takes `--json`; exit codes are `0` ok, `1` validation/test/fault
 failure, `2` invalid invocation.
 
 ```sh
+brew install cafecito-games/tap/bt
+# or
 go install github.com/cafecito-games/bt/cmd/bt@latest
 ```
 
