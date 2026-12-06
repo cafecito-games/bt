@@ -93,34 +93,45 @@ return function(__data, __blackboard_data, __config, __host, __args, __probe_onl
 		end
 
 		local function _iterate()
-			local keys = {}
-			local values = {}
-			local count = 0
-			for key, value in _next, methods do
-				if value ~= nil then
-					count = count + 1
-					keys[count] = key
-					values[key] = value
-				end
+			local method_keys = {}
+			local method_count = 0
+			for key in _next, methods do
+				method_count = method_count + 1
+				method_keys[method_count] = key
 			end
+			_table_sort(method_keys)
+
+			-- The backing iterator supplies sorted keys. Resolve values only
+			-- when their turn comes so method keys can be yielded first.
+			local data_next, data_state, data_key
 			if backing_data ~= nil then
-				for key, value in _pairs(backing_data) do
-					if values[key] == nil and value ~= nil then
-						count = count + 1
-						keys[count] = key
-						values[key] = value
+				data_next, data_state, data_key = _pairs(backing_data)
+			end
+			local data_ready = false
+			local method_index = 1
+			return function()
+				while true do
+					if data_next ~= nil and not data_ready then
+						data_key = data_next(data_state, data_key)
+						data_ready = true
+					end
+					local method_key = method_keys[method_index]
+					if method_key ~= nil and (data_key == nil or method_key <= data_key) then
+						method_index = method_index + 1
+						if method_key == data_key then
+							data_ready = false
+						end
+						return method_key, methods[method_key]
+					end
+					if data_key == nil then
+						return nil
+					end
+					data_ready = false
+					local value = _lookup(nil, data_key)
+					if value ~= nil then
+						return data_key, value
 					end
 				end
-			end
-			_table_sort(keys)
-			local index = 0
-			return function()
-				index = index + 1
-				local key = keys[index]
-				if key == nil then
-					return nil
-				end
-				return key, values[key]
 			end
 		end
 
@@ -557,7 +568,7 @@ func NewLuaBridge[B, E any]() (*LuaBridge[B, E], error) {
 			if !ok {
 				return luascript.Nil(), luascript.Nil(), fmt.Errorf("bt: BehaviorContext received %T receiver", call.Receiver())
 			}
-			return iterateNamedFields(invocation.contextFieldNames, previousKey, invocation.contextField)
+			return nextNamedField(invocation.contextFieldNames, previousKey), luascript.Nil(), nil
 		},
 	})
 	if err != nil {
@@ -576,7 +587,7 @@ func NewLuaBridge[B, E any]() (*LuaBridge[B, E], error) {
 			if !ok {
 				return luascript.Nil(), luascript.Nil(), fmt.Errorf("bt: BehaviorBlackboard received %T receiver", call.Receiver())
 			}
-			return iterateNamedFields(invocation.bbFieldNames, previousKey, invocation.blackboardField)
+			return nextNamedField(invocation.bbFieldNames, previousKey), luascript.Nil(), nil
 		},
 	})
 	if err != nil {
@@ -587,32 +598,25 @@ func NewLuaBridge[B, E any]() (*LuaBridge[B, E], error) {
 	return bridge, nil
 }
 
-func iterateNamedFields(
-	sortedNames []string,
-	previousKey luascript.Value,
-	resolve func(name string) luascript.Value,
-) (luascript.Value, luascript.Value, error) {
-	start := 0
+// nextNamedField lets the proxy merge field names with method names before
+// resolving values through the same lookup path used for direct indexing.
+func nextNamedField(sortedNames []string, previousKey luascript.Value) luascript.Value {
+	index := 0
 	if !previousKey.IsNil() {
 		previousName, ok := previousKey.AsString()
 		if !ok {
-			return luascript.Nil(), luascript.Nil(), nil
+			return luascript.Nil()
 		}
-		index, found := slices.BinarySearch(sortedNames, previousName)
+		var found bool
+		index, found = slices.BinarySearch(sortedNames, previousName)
 		if found {
-			start = index + 1
-		} else {
-			start = index
+			index++
 		}
 	}
-	for index := start; index < len(sortedNames); index++ {
-		name := sortedNames[index]
-		value := resolve(name)
-		if !value.IsNil() {
-			return luascript.String(name), value, nil
-		}
+	if index < len(sortedNames) {
+		return luascript.String(sortedNames[index])
 	}
-	return luascript.Nil(), luascript.Nil(), nil
+	return luascript.Nil()
 }
 
 // MustNewLuaBridge calls NewLuaBridge and panics on error.
