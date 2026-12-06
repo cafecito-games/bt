@@ -1,0 +1,23 @@
+{
+  "cases": [
+    {
+      "name": "raises alert when wounded",
+      "ticks": [
+        {
+          "env": { "hp": 10 },
+          "expect_status": "success",
+          "expect_active_labels": ["alert"],
+          "expect_events": [{ "name": "alert", "payload": { "tick": 1 } }],
+          "expect_blackboard": { "alert_level": 2 },
+          "expect_no_faults": true
+        }
+      ]
+    },
+    {
+      "name": "patrols while healthy",
+      "ticks": [
+        { "env": { "hp": 100 }, "expect_status": "running", "expect_active_labels": ["idle"] }
+      ]
+    }
+  ]
+}

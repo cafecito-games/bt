@@ -1,0 +1,12 @@
+{
+  "runtime.version": "Lua 5.5",
+  "runtime.builtin": {
+    "basic": "disable",
+    "debug": "disable",
+    "io": "disable",
+    "os": "disable",
+    "package": "disable",
+    "string": "disable"
+  },
+  "workspace.library": ["tools/lua"]
+}

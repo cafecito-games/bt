@@ -193,3 +193,58 @@ func TestCLIDescribeCheckRenderRunAndTest(t *testing.T) {
 	assert.Equal(t, 1, testOut.Passed)
 	assert.Equal(t, 0, testOut.Failed)
 }
+
+func TestCLIDescribeDefinitions(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"describe", "--definitions"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+
+	definitions := stdout.String()
+	assert.True(t, strings.HasPrefix(definitions, "---@meta _\n"), definitions)
+	assert.Contains(t, definitions, `---@alias BT.Decision "success" | "failure" | "running"`)
+	assert.Contains(t, definitions, "---@class BT.Context")
+	assert.Contains(t, definitions, "---@field tick integer")
+	assert.Contains(t, definitions, "---@field emit fun(name: string, payload?: any): boolean")
+
+	// --namespace renames every generated class and alias.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--namespace", "WorldBT"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	assert.Contains(t, stdout.String(), "---@class WorldBT.Context")
+	assert.NotContains(t, stdout.String(), "---@class BT.Context")
+
+	// An invalid namespace is a usage error, not a malformed definitions file.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--namespace", "not valid"}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, exitCodeFailure, code)
+
+	// --definitions and --json ask for two different documents on stdout.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, exitCodeUsage, code)
+}
+
+// The sentry example commits generated definitions so editors work on a fresh
+// checkout. Regenerate with:
+//
+//	go run ./cmd/bt describe --definitions > examples/sentry/tools/lua/bt.d.lua
+func TestSentryExampleDefinitionsAreCurrent(t *testing.T) {
+	t.Parallel()
+
+	committedPath := filepath.Join("..", "..", "examples", "sentry", "tools", "lua", "bt.d.lua")
+	committed, err := os.ReadFile(committedPath)
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"describe", "--definitions"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+
+	assert.Equal(t, string(committed), stdout.String(),
+		"examples/sentry/tools/lua/bt.d.lua is stale; regenerate it with "+
+			"`go run ./cmd/bt describe --definitions > examples/sentry/tools/lua/bt.d.lua`")
+}
