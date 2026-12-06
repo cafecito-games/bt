@@ -4,11 +4,12 @@
 package bt
 
 import (
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/cafecito-games/luascript/pkg/luascript"
 )
 
 // DefaultLuaDefinitionsNamespace prefixes generated class and alias names when
@@ -20,17 +21,6 @@ var luaDefinitionsNamespacePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`
 // luaDefinitionsClassPattern bounds a declared LuaFieldDoc.Class to a plain
 // identifier, so a host-supplied name cannot inject Lua into a class line.
 var luaDefinitionsClassPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
-
-// luaScalarTypeNames maps host API scalar type names onto Lua Language Server
-// type names. Names absent from the table pass through unchanged, so a host may
-// emit "table", "string", or its own alias name directly.
-var luaScalarTypeNames = map[string]string{
-	"bool":    "boolean",
-	"int32":   "integer",
-	"int64":   "integer",
-	"float32": "number",
-	"float64": "number",
-}
 
 // LuaDefinitionsOptions configures RenderLuaDefinitions.
 type LuaDefinitionsOptions struct {
@@ -61,6 +51,13 @@ func (options LuaDefinitionsOptions) namespace() string {
 // field of the same name, letting a host document a callable field as a
 // function signature rather than an opaque type.
 //
+// The projection onto Lua types -- which Lua type each host scalar becomes,
+// how a list and a union are written, how classes are laid out -- belongs to
+// luascript, which owns the marshalling those types describe. What stays here
+// is bt's own: the path model that gives each structured value its class name,
+// the status alias, and the fail-closed checks that refuse a surface whose
+// documentation would not describe it.
+//
 // Output is deterministic: the same spec always renders byte-identical bytes.
 func RenderLuaDefinitions(spec LuaLeafAPISpec, options LuaDefinitionsOptions) ([]byte, error) {
 	namespace := options.namespace()
@@ -72,68 +69,64 @@ func RenderLuaDefinitions(spec LuaLeafAPISpec, options LuaDefinitionsOptions) ([
 		)
 	}
 
-	renderer := &luaDefinitionsRenderer{
-		namespace:      namespace,
-		enums:          make(map[string]bool, len(spec.ParameterEnums)),
-		enumClasses:    make(map[string]string, len(spec.ParameterEnums)),
-		emittedClasses: make(map[string]bool),
-		shared:         make(map[string]string),
+	projector := &luaDefinitionsProjector{
+		namespace:   namespace,
+		enums:       make(map[string]bool, len(spec.ParameterEnums)),
+		enumClasses: make(map[string]string, len(spec.ParameterEnums)),
+		classPaths:  make(map[string]string),
 	}
 	for _, enum := range spec.ParameterEnums {
-		renderer.enums[enum.Name] = true
-		renderer.enumClasses[renderer.className(enum.Name)] = enum.Name
+		projector.enums[enum.Name] = true
+		projector.enumClasses[projector.className(enum.Name)] = enum.Name
 	}
-	if err := renderer.collectMethods(spec); err != nil {
+	if err := projector.collectMethods(spec); err != nil {
 		return nil, err
 	}
 
-	renderer.lines = append(renderer.lines, "---@meta _")
-	for _, line := range options.Header {
-		if strings.HasPrefix(line, "-") {
-			renderer.lines = append(renderer.lines, line)
-			continue
-		}
-		renderer.lines = append(renderer.lines, strings.TrimRight("-- "+line, " "))
+	surface := luascript.HostSurface{
+		Enums: make([]luascript.SurfaceEnum, 0, len(spec.ParameterEnums)+1),
 	}
-	renderer.lines = append(
-		renderer.lines,
-		fmt.Sprintf(`---@alias %s.Decision "success" | "failure" | "running"`, namespace),
-		"",
-	)
-
+	surface.Enums = append(surface.Enums, luascript.SurfaceEnum{
+		Name:        namespace + ".Decision",
+		Description: "The status a leaf returns.",
+		Values:      []string{"success", "failure", "running"},
+	})
 	for _, enum := range spec.ParameterEnums {
 		values := make([]string, 0, len(enum.Values))
 		for _, value := range enum.Values {
-			encoded, err := json.Marshal(value.Value)
-			if err != nil {
-				return nil, fmt.Errorf("bt: encoding enum %q value %q: %w", enum.Name, value.Value, err)
-			}
-			values = append(values, string(encoded))
+			values = append(values, value.Value)
 		}
-		renderer.lines = append(
-			renderer.lines,
-			fmt.Sprintf("---@alias %s %s", renderer.className(enum.Name), strings.Join(values, " | ")),
-			"",
-		)
+		surface.Enums = append(surface.Enums, luascript.SurfaceEnum{
+			Name:        projector.className(enum.Name),
+			Description: enum.Description,
+			Values:      values,
+		})
 	}
 
-	renderer.emitRecord("", "", spec.ContextFields)
+	projector.projectRecord("", "", "The context one leaf invocation receives.", spec.ContextFields)
+	surface.Handles = projector.handles
 
-	if len(renderer.conflicts) > 0 {
+	if len(projector.conflicts) > 0 {
 		return nil, fmt.Errorf(
 			"bt: lua definitions have conflicting class name(s): %s",
-			strings.Join(renderer.conflicts, ", "),
+			strings.Join(projector.conflicts, ", "),
 		)
 	}
-
-	if unreachable := renderer.unreachableMethodPaths(); len(unreachable) > 0 {
+	if unreachable := projector.unreachableMethodPaths(); len(unreachable) > 0 {
 		return nil, fmt.Errorf(
 			"bt: lua definitions cannot nest method(s) under missing context field path(s): %s",
 			strings.Join(unreachable, ", "),
 		)
 	}
 
-	return []byte(strings.Join(renderer.lines, "\n")), nil
+	rendered, err := luascript.RenderDefinitions(surface, luascript.DefinitionsOptions{
+		MetaName: "_",
+		Header:   options.Header,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bt: rendering lua definitions: %w", err)
+	}
+	return rendered, nil
 }
 
 // LuaDefinitions renders this registry's host surface as Lua Language Server
@@ -158,9 +151,10 @@ type luaDefinitionsMethod struct {
 	description  string
 }
 
-type luaDefinitionsRenderer struct {
+// luaDefinitionsProjector turns a LuaLeafAPISpec into a luascript.HostSurface.
+type luaDefinitionsProjector struct {
 	namespace string
-	lines     []string
+	handles   []luascript.SurfaceHandle
 	// enums names every declared parameter enum, so a field or parameter
 	// declared with an enum's name resolves to that enum's generated alias.
 	enums map[string]bool
@@ -173,36 +167,34 @@ type luaDefinitionsRenderer struct {
 	names map[string]map[string]bool
 	// emitted records which parent paths produced a class.
 	emitted map[string]bool
-	// emittedClasses records which class names have already been rendered, so a
-	// record declared under a shared Class renders exactly once.
-	emittedClasses map[string]bool
-	// shared maps a declared Class onto the path that first rendered it, for
-	// diagnostics when a second path would contribute members to it.
-	shared map[string]string
+	// classPaths maps each projected class name onto the path that produced it,
+	// so a record reachable from several paths is projected once and the second
+	// path is checked rather than silently dropped.
+	classPaths map[string]string
 	// conflicts collects classes a second path tried to extend after the first
-	// had already rendered them.
+	// had already been projected.
 	conflicts []string
 }
 
-func (renderer *luaDefinitionsRenderer) collectMethods(spec LuaLeafAPISpec) error {
-	renderer.byParent = make(map[string][]luaDefinitionsMethod)
-	renderer.names = make(map[string]map[string]bool)
-	renderer.emitted = make(map[string]bool)
+func (projector *luaDefinitionsProjector) collectMethods(spec LuaLeafAPISpec) error {
+	projector.byParent = make(map[string][]luaDefinitionsMethod)
+	projector.names = make(map[string]map[string]bool)
+	projector.emitted = make(map[string]bool)
 
 	add := func(method luaDefinitionsMethod, qualifiedName string) error {
 		parent, _, leaf := cutLast(qualifiedName, ".")
 		if leaf == "" {
 			return fmt.Errorf("bt: lua definitions method name %q must not be empty", qualifiedName)
 		}
-		if renderer.names[parent][leaf] {
+		if projector.names[parent][leaf] {
 			return fmt.Errorf("bt: lua definitions declare method %q more than once", qualifiedName)
 		}
 		method.name = leaf
-		renderer.byParent[parent] = append(renderer.byParent[parent], method)
-		if renderer.names[parent] == nil {
-			renderer.names[parent] = make(map[string]bool)
+		projector.byParent[parent] = append(projector.byParent[parent], method)
+		if projector.names[parent] == nil {
+			projector.names[parent] = make(map[string]bool)
 		}
-		renderer.names[parent][leaf] = true
+		projector.names[parent][leaf] = true
 		return nil
 	}
 
@@ -237,22 +229,22 @@ func (renderer *luaDefinitionsRenderer) collectMethods(spec LuaLeafAPISpec) erro
 
 // unreachableMethodPaths lists parent paths that declared methods but never
 // produced a class, which means the methods would be silently dropped.
-func (renderer *luaDefinitionsRenderer) unreachableMethodPaths() []string {
+func (projector *luaDefinitionsProjector) unreachableMethodPaths() []string {
 	var missing []string
-	for _, query := range sortedKeys(renderer.byParent) {
-		if query != "" && !renderer.emitted[query] {
+	for _, query := range sortedKeys(projector.byParent) {
+		if query != "" && !projector.emitted[query] {
 			missing = append(missing, query)
 		}
 	}
 	return missing
 }
 
-func (renderer *luaDefinitionsRenderer) className(path string) string {
+func (projector *luaDefinitionsProjector) className(path string) string {
 	if path == "" {
-		return renderer.namespace + ".Context"
+		return projector.namespace + ".Context"
 	}
 	var builder strings.Builder
-	builder.WriteString(renderer.namespace)
+	builder.WriteString(projector.namespace)
 	builder.WriteByte('.')
 	for part := range strings.SplitSeq(strings.ReplaceAll(path, ".", "_"), "_") {
 		builder.WriteString(titleCaseWord(part))
@@ -263,182 +255,213 @@ func (renderer *luaDefinitionsRenderer) className(path string) string {
 // structuredClassName is the class name for a structured value: the declared
 // Class when the host named one, so every path carrying that record shares a
 // single class, and otherwise a name derived from the value's path.
-func (renderer *luaDefinitionsRenderer) structuredClassName(path string, class string) string {
+func (projector *luaDefinitionsProjector) structuredClassName(path string, class string) string {
 	if class != "" {
 		// A declared Class is a host type name that is already cased the way
 		// its author wrote it, so it is used verbatim rather than re-cased.
-		return renderer.namespace + "." + class
+		return projector.namespace + "." + class
 	}
-	return renderer.className(path)
+	return projector.className(path)
 }
 
-// fieldType renders the Lua type of one field, emitting a nested class first
-// when the field carries its own members or methods.
-func (renderer *luaDefinitionsRenderer) fieldType(path string, field LuaFieldDoc, suppressNil bool) string {
-	if len(field.Fields) == 0 && len(renderer.byParent[path]) == 0 {
-		return renderer.typeExpression(field.Type, suppressNil)
+// projectRecord appends one SurfaceHandle for the structured value at path and
+// returns its class name. A class already projected from another path is
+// returned without being projected twice, which is how a record reachable from
+// several paths stays one type.
+// description is set only for the context itself: a record reachable from
+// several paths has no description of its own in the spec, and borrowing one
+// from whichever field or parameter reached it first would read as the record's
+// own documentation while being arbitrary.
+func (projector *luaDefinitionsProjector) projectRecord(
+	path string,
+	class string,
+	description string,
+	fields []LuaFieldDoc,
+) string {
+	projector.emitted[path] = true
+	if class != "" && !luaDefinitionsClassPattern.MatchString(class) {
+		projector.conflicts = append(projector.conflicts, fmt.Sprintf(
+			"%q (declared at %q) must match %s", class, path, luaDefinitionsClassPattern,
+		))
+		return ""
 	}
-	renderer.emitRecord(path, field.Class, field.Fields)
-	name := renderer.structuredClassName(path, field.Class)
-	if field.Type == "list<table>" {
-		name += "[]"
+	name := projector.structuredClassName(path, class)
+	if first, already := projector.classPaths[name]; already {
+		// Methods attach to a path, so a second path carrying its own would be
+		// silently dropped rather than merged.
+		if len(projector.byParent[path]) > 0 {
+			projector.conflicts = append(projector.conflicts, fmt.Sprintf(
+				"%s (declared at %q, already rendered from %q)", name, path, first,
+			))
+		}
+		return name
 	}
-	if field.Nullable && !suppressNil {
-		// A structured value that may be absent is a union, the same as a
-		// scalar that may be absent.
-		name += " | nil"
+	if enum, shadowed := projector.enumClasses[name]; shadowed {
+		projector.conflicts = append(projector.conflicts, fmt.Sprintf(
+			"%s (record at %q collides with the alias for enum %q)", name, path, enum,
+		))
+		return ""
+	}
+	projector.classPaths[name] = path
+
+	// Reserve this handle's slot before recursing, so a nested record cannot
+	// claim the same class name through a different path.
+	index := len(projector.handles)
+	projector.handles = append(projector.handles, luascript.SurfaceHandle{})
+
+	qualified := func(leaf string) string {
+		if path == "" {
+			return leaf
+		}
+		return path + "." + leaf
+	}
+
+	surfaceFields := make([]luascript.SurfaceField, 0, len(fields))
+	for _, field := range fields {
+		if projector.names[path][field.Name] {
+			// A method of the same name documents this field as callable.
+			continue
+		}
+		surfaceFields = append(surfaceFields, projector.projectField(qualified(field.Name), field))
+	}
+
+	functions := make([]luascript.SurfaceFunction, 0, len(projector.byParent[path]))
+	for _, method := range projector.byParent[path] {
+		functions = append(functions, projector.projectMethod(qualified(method.name), method))
+	}
+
+	projector.handles[index] = luascript.SurfaceHandle{
+		// Name identifies the handle to luascript, which bounds it to letters,
+		// digits and underscores; ClassName is the dotted name a leaf author
+		// annotates against.
+		Name:        strings.NewReplacer(".", "_", "-", "_").Replace(name),
+		ClassName:   name,
+		Description: collapseWhitespace(description),
+		Fields:      surfaceFields,
+		Functions:   functions,
 	}
 	return name
 }
 
-func (renderer *luaDefinitionsRenderer) methodType(path string, method luaDefinitionsMethod) string {
-	parameters := make([]string, 0, len(method.parameters))
+// projectField renders one field, projecting a class for it first when the
+// field carries its own members or methods.
+func (projector *luaDefinitionsProjector) projectField(path string, field LuaFieldDoc) luascript.SurfaceField {
+	projected := luascript.SurfaceField{
+		Name:        field.Name,
+		Description: collapseWhitespace(field.Description),
+	}
+	if len(field.Fields) == 0 && len(projector.byParent[path]) == 0 {
+		// On a field, LuaLS's "?" already means "may be nil": there is no call
+		// site for an argument to be omitted from. So a nullable field renders
+		// as "name?" with nil dropped from its union, which is what bt has
+		// always emitted, and a field that merely carries nil among its types
+		// keeps it there.
+		resolved, carriesNil := projector.typeExpression(field.Type, field.Nullable)
+		if carriesNil {
+			projected.Type = resolved
+			projected.Optional = true
+			return projected
+		}
+		projected.Type = resolved
+		return projected
+	}
+	name := projector.projectRecord(path, field.Class, "", field.Fields)
+	if field.Type == "list<table>" {
+		// A list of records is never itself nil here: an absent list reaches
+		// Lua as an empty one.
+		projected.Type = name + "[]"
+		return projected
+	}
+	projected.Type = name
+	projected.Optional = field.Nullable
+	return projected
+}
+
+func (projector *luaDefinitionsProjector) projectMethod(
+	path string,
+	method luaDefinitionsMethod,
+) luascript.SurfaceFunction {
+	projected := luascript.SurfaceFunction{
+		Name:        method.name,
+		Description: collapseWhitespace(method.description),
+	}
 	for _, parameter := range method.parameters {
 		// Optional means the argument may be omitted, which LuaLS writes as a
 		// trailing "?". Nullable means it must be passed but may be nil, which
 		// is a union. Collapsing the two would let a required argument be left
-		// out.
-		optional := ""
-		if parameter.Optional {
-			optional = "?"
+		// out, so each is carried separately.
+		projectedParam := luascript.SurfaceParam{
+			Name:        parameter.Name,
+			Description: collapseWhitespace(parameter.Description),
+			Optional:    parameter.Optional,
 		}
-		parameterType := renderer.fieldType(path+"."+parameter.Name, LuaFieldDoc{
-			Name:     parameter.Name,
-			Type:     parameter.Type,
-			Fields:   parameter.Fields,
-			Nullable: parameter.Nullable,
-			Class:    parameter.Class,
-		}, parameter.Optional)
-		parameters = append(parameters, parameter.Name+optional+": "+parameterType)
+		if len(parameter.Fields) > 0 {
+			projectedParam.Type = projector.projectRecord(
+				path+"."+parameter.Name, parameter.Class, "", parameter.Fields)
+			projectedParam.Nullable = parameter.Nullable
+		} else {
+			projectedParam.Type, projectedParam.Nullable =
+				projector.typeExpression(parameter.Type, parameter.Nullable)
+		}
+		projected.Params = append(projected.Params, projectedParam)
 	}
 
-	returnType := method.returns
-	if method.returnNil && !strings.Contains(returnType, "nil") {
-		returnType += "|nil"
-	}
-	returns := renderer.typeExpression(returnType, false)
+	// A host may say a return is nullable either with the flag or with a nil
+	// member in the type, so both are normalized before the class name, when
+	// there is one, replaces the "table" the spec declared.
+	returnType, returnNullable := projector.typeExpression(method.returns, method.returnNil)
+	returned := luascript.SurfaceReturn{Type: returnType, Nullable: returnNullable}
 	if len(method.returnFields) > 0 {
-		resultPath := path + ".result"
-		renderer.emitRecord(resultPath, method.returnClass, method.returnFields)
-		returns = strings.Replace(returns, "table", renderer.structuredClassName(resultPath, method.returnClass), 1)
+		// A return's record hangs off ".result" under the method's own path, so
+		// an undeclared one is named for what it is: observe yields
+		// <namespace>.ObserveResult.
+		name := projector.projectRecord(path+".result", method.returnClass, "", method.returnFields)
+		if strings.HasPrefix(returnType, "list<") {
+			returned.Type = name + "[]"
+			returned.Nullable = false
+		} else {
+			returned.Type = name
+		}
 	}
-	return "fun(" + strings.Join(parameters, ", ") + "): " + returns
+	projected.Returns = []luascript.SurfaceReturn{returned}
+	return projected
 }
 
-type luaDefinitionsAnnotation struct {
-	name        string
-	annotation  string
-	description string
-}
-
-// emitRecord appends the class for path. Nested classes are emitted first, so
-// a reader meets every referenced type before the type that references it.
-func (renderer *luaDefinitionsRenderer) emitRecord(path string, class string, fields []LuaFieldDoc) {
-	renderer.emitted[path] = true
-	if class != "" && !luaDefinitionsClassPattern.MatchString(class) {
-		renderer.conflicts = append(renderer.conflicts, fmt.Sprintf(
-			"%q (declared at %q) must match %s", class, path, luaDefinitionsClassPattern,
-		))
-		return
-	}
-	name := renderer.structuredClassName(path, class)
-	if renderer.emittedClasses[name] {
-		// Already rendered, because another path declared the same Class.
-		// Methods attach to a path, so a second path carrying its own would be
-		// silently dropped rather than merged.
-		if len(renderer.byParent[path]) > 0 {
-			renderer.conflicts = append(renderer.conflicts, fmt.Sprintf(
-				"%s (declared at %q, already rendered from %q)", name, path, renderer.shared[name],
-			))
-		}
-		return
-	}
-	if enum, shadowed := renderer.enumClasses[name]; shadowed {
-		renderer.conflicts = append(renderer.conflicts, fmt.Sprintf(
-			"%s (record at %q collides with the alias for enum %q)", name, path, enum,
-		))
-		return
-	}
-	renderer.emittedClasses[name] = true
-	if class != "" {
-		renderer.shared[name] = path
-	}
-
-	qualified := func(name string) string {
-		if path == "" {
-			return name
-		}
-		return path + "." + name
-	}
-
-	annotations := make([]luaDefinitionsAnnotation, 0, len(fields)+len(renderer.byParent[path]))
-	for _, field := range fields {
-		if renderer.names[path][field.Name] {
-			// A method of the same name documents this field as callable.
-			continue
-		}
-		name := field.Name
-		if field.Nullable {
-			name += "?"
-		}
-		annotations = append(annotations, luaDefinitionsAnnotation{
-			name:        name,
-			annotation:  renderer.fieldType(qualified(field.Name), field, field.Nullable),
-			description: field.Description,
-		})
-	}
-	for _, method := range renderer.byParent[path] {
-		annotations = append(annotations, luaDefinitionsAnnotation{
-			name:        method.name,
-			annotation:  renderer.methodType(qualified(method.name), method),
-			description: method.description,
-		})
-	}
-
-	renderer.lines = append(renderer.lines, "---@class "+name)
-	for _, entry := range annotations {
-		line := "---@field " + entry.name + " " + entry.annotation + " " + collapseWhitespace(entry.description)
-		renderer.lines = append(renderer.lines, strings.TrimRight(line, " "))
-	}
-	renderer.lines = append(renderer.lines, "")
-}
-
-// typeExpression maps a host API type name onto a Lua Language Server type
-// expression: list<T> resolves to T[], declared enum names resolve to their
-// generated alias, and union members that collapse onto the same Lua type
-// (int32|int64 both map to integer) are deduplicated.
-//
-// suppressNil drops a nil member from the union, for a field or parameter
-// already marked optional with "?", where "integer | nil" would be redundant.
-func (renderer *luaDefinitionsRenderer) typeExpression(apiType string, suppressNil bool) string {
+// typeExpression resolves the bt-specific parts of a host API type name and
+// leaves the rest to luascript: a declared enum name becomes that enum's
+// generated alias, and a nil member becomes the structured Nullable flag so
+// luascript can tell "may be omitted" from "may be nil". Scalar mapping, list
+// syntax and union deduplication are luascript's.
+func (projector *luaDefinitionsProjector) typeExpression(
+	apiType string,
+	nullable bool,
+) (string, bool) {
 	if inner, found := strings.CutPrefix(apiType, "list<"); found {
 		if element, closed := strings.CutSuffix(inner, ">"); closed {
-			return renderer.typeExpression(element, false) + "[]"
+			elementType, _ := projector.typeExpression(element, false)
+			return "list<" + elementType + ">", nullable
 		}
 	}
 
 	parts := strings.Split(apiType, "|")
 	members := make([]string, 0, len(parts))
-	seen := make(map[string]bool, len(parts))
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		switch {
-		case suppressNil && part == "nil" && len(parts) > 1:
+		case part == "nil":
+			// A nil member is the nullable flag, not a type.
+			nullable = true
 			continue
-		case renderer.enums[part]:
-			part = renderer.className(part)
-		default:
-			if mapped, isScalar := luaScalarTypeNames[part]; isScalar {
-				part = mapped
-			}
+		case projector.enums[part]:
+			part = projector.className(part)
 		}
-		if seen[part] {
-			continue
-		}
-		seen[part] = true
 		members = append(members, part)
 	}
-	return strings.Join(members, " | ")
+	if len(members) == 0 {
+		// A type of exactly "nil" carries no other member to be nullable about.
+		return "nil", false
+	}
+	return strings.Join(members, "|"), nullable
 }
 
 // titleCaseWord uppercases the first letter of each run of letters and

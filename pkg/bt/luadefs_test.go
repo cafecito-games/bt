@@ -191,8 +191,12 @@ func TestRenderLuaDefinitionsDefaultsNamespace(t *testing.T) {
 
 	rendered, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{}, bt.LuaDefinitionsOptions{})
 	require.NoError(t, err)
-	assert.Contains(t, string(rendered), `---@alias BT.Decision "success" | "failure" | "running"`)
-	assert.Contains(t, string(rendered), "---@class BT.Context")
+	definitions := string(rendered)
+	assert.Contains(t, definitions, "---@alias BT.Decision")
+	for _, status := range []string{"success", "failure", "running"} {
+		assert.Contains(t, definitions, `---| "`+status+`"`)
+	}
+	assert.Contains(t, definitions, "---@class BT.Context")
 }
 
 func TestRenderLuaDefinitionsRejectsInvalidNamespace(t *testing.T) {

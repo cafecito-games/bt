@@ -203,7 +203,10 @@ func TestCLIDescribeDefinitions(t *testing.T) {
 
 	definitions := stdout.String()
 	assert.True(t, strings.HasPrefix(definitions, "---@meta _\n"), definitions)
-	assert.Contains(t, definitions, `---@alias BT.Decision "success" | "failure" | "running"`)
+	assert.Contains(t, definitions, "---@alias BT.Decision")
+	for _, status := range []string{"success", "failure", "running"} {
+		assert.Contains(t, definitions, `---| "`+status+`"`)
+	}
 	assert.Contains(t, definitions, "---@class BT.Context")
 	assert.Contains(t, definitions, "---@field tick integer")
 	assert.Contains(t, definitions, "---@field emit fun(name: string, payload?: any): boolean")

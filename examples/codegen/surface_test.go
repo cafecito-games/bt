@@ -119,18 +119,21 @@ func TestGeneratedSurfaceProducesEditorTypes(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(rendered, "---@class BT.Observed\n"),
 		"the shared record is declared exactly once")
 	// Nesting is typed to its full depth rather than flattening to a table.
-	assert.Contains(t, rendered, "---@field movement BT.Movement Where the entity is and where it is headed.")
-	assert.Contains(t, rendered, "---@field effects BT.Effect[] Every effect currently applied to the entity.")
-	assert.Contains(t, rendered, "---@field modifiers BT.Modifier[] Every stat change the effect contributes.")
+	assert.Contains(t, rendered, "---@field movement BT.Movement # Where the entity is and where it is headed.")
+	assert.Contains(t, rendered, "---@field effects BT.Effect[] # Every effect currently applied to the entity.")
+	assert.Contains(t, rendered, "---@field modifiers BT.Modifier[] # Every stat change the effect contributes.")
 	assert.Contains(t, rendered, "---@field next_step? BT.Step")
 	// A field group member returning a record is typed the same way a query is.
 	assert.Contains(t, rendered, "---@field self BT.SelfSnapshot")
 	// Struct field doc comments became field documentation.
-	assert.Contains(t, rendered, "---@field has_line_of_sight boolean Whether a clear line of sight holds.")
+	assert.Contains(t, rendered, "---@field has_line_of_sight boolean # Whether a clear line of sight holds.")
 	// The action is typed from its Go signature.
 	assert.Contains(t, rendered, "---@field flee fun(): boolean")
 	// A named Go string type with package-scope constants becomes a closed alias.
-	assert.Contains(t, rendered, `---@alias BT.Stat "attack" | "defense" | "speed"`)
+	assert.Contains(t, rendered, "---@alias BT.Stat")
+	for _, stat := range []string{"attack", "defense", "speed"} {
+		assert.Contains(t, rendered, `---| "`+stat+`"`)
+	}
 	assert.Contains(t, rendered, "---@field is_boosted fun(stat: BT.Stat): boolean")
 }
 
