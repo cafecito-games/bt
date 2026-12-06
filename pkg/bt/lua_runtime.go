@@ -55,6 +55,9 @@ const (
 	luaMaxParamNameLength  = 64
 	luaMaxFaultDetailBytes = 256
 	luaProbeHeadroomUnits  = 512
+
+	maxPinnedValuesPerRuntime      = 256
+	maxPinnedHandleTypesPerRuntime = 64
 )
 
 var errLuaHostCallLimitExceeded = errors.New("bt: lua leaf exceeded host call limit")
@@ -182,6 +185,8 @@ type LuaMetrics struct {
 type LuaRuntime struct {
 	limits                 LuaLimits
 	vm                     *luascript.VM
+	pinnedValues           map[luascript.Value]luascript.PinnedValue
+	pinnedHandleTypes      map[*luascript.HandleType]struct{}
 	currentTick            int64
 	tickInitialized        bool
 	tickExecutionUnitsUsed uint64
@@ -372,6 +377,46 @@ func (node *luaLeafNode[B, E]) Tick(tick *Tick[B, E]) Status {
 	return node.tickWithFallbackVM(tick)
 }
 
+func (runtime *LuaRuntime) pinValue(value luascript.Value) luascript.Value {
+	if value.IsNil() {
+		return value
+	}
+	if pinned, exists := runtime.pinnedValues[value]; exists {
+		return pinned
+	}
+	if len(runtime.pinnedValues) >= maxPinnedValuesPerRuntime {
+		return value
+	}
+	pinned, err := runtime.vm.Pin(value)
+	if err != nil {
+		return value
+	}
+	if runtime.pinnedValues == nil {
+		runtime.pinnedValues = make(map[luascript.Value]luascript.PinnedValue, 16)
+	}
+	runtime.pinnedValues[value] = pinned
+	return pinned
+}
+
+func (runtime *LuaRuntime) pinHandleType(handleType *luascript.HandleType) {
+	if handleType == nil {
+		return
+	}
+	if _, exists := runtime.pinnedHandleTypes[handleType]; exists {
+		return
+	}
+	if len(runtime.pinnedHandleTypes) >= maxPinnedHandleTypesPerRuntime {
+		return
+	}
+	if _, err := runtime.vm.Pin(handleType.New(nil)); err != nil {
+		return
+	}
+	if runtime.pinnedHandleTypes == nil {
+		runtime.pinnedHandleTypes = make(map[*luascript.HandleType]struct{}, 4)
+	}
+	runtime.pinnedHandleTypes[handleType] = struct{}{}
+}
+
 func (node *luaLeafNode[B, E]) tickWithFallbackVM(tick *Tick[B, E]) Status {
 	instance, ok := fallbackLuaVMPool.Get().(*luascript.VM)
 	if !ok {
@@ -387,7 +432,15 @@ func (node *luaLeafNode[B, E]) tickWithFallbackVM(tick *Tick[B, E]) Status {
 	}); err != nil {
 		return Failure
 	}
-	status, _, _, _ := node.executeInVM(instance, tick, limits.MaxHostCallsPerCall)
+	status, _, _, _ := node.executeInVM(
+		instance,
+		tick,
+		limits.MaxHostCallsPerCall,
+		node.leaf.trampolineConfig,
+		node.argsValue,
+		node.leaf.contextFieldList,
+		node.leaf.bbFieldList,
+	)
 	return status
 }
 
@@ -426,6 +479,18 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 	cappedByTickMemory := remainingMemory < runtime.limits.MaxMemoryBytesPerCall
 	effectiveMemory := min(runtime.limits.MaxMemoryBytesPerCall, remainingMemory)
 
+	// Pin immutable bridge tables and handle metatables on this VM before Reset
+	// applies per-call limits so subsequent ticks reuse the pinned structures.
+	bridge := node.leaf.bridge
+	runtime.pinHandleType(bridge.contextHandleType)
+	if bridge.hasHostBlackboardFields() {
+		runtime.pinHandleType(bridge.blackboardHandleType)
+	}
+	trampolineConfig := runtime.pinValue(node.leaf.trampolineConfig)
+	argsValue := runtime.pinValue(node.argsValue)
+	contextFieldList := runtime.pinValue(node.leaf.contextFieldList)
+	bbFieldList := runtime.pinValue(node.leaf.bbFieldList)
+
 	if err := runtime.vm.Reset(luascript.Limits{
 		MaxSourceBytes:    runtime.limits.MaxSourceBytes,
 		MaxExecutionUnits: effectiveExec,
@@ -445,7 +510,15 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		return Failure
 	}
 
-	status, usage, faultReason, faultDetail := node.executeInVM(runtime.vm, tick, runtime.limits.MaxHostCallsPerCall)
+	status, usage, faultReason, faultDetail := node.executeInVM(
+		runtime.vm,
+		tick,
+		runtime.limits.MaxHostCallsPerCall,
+		trampolineConfig,
+		argsValue,
+		contextFieldList,
+		bbFieldList,
+	)
 
 	runtime.metrics.TotalCalls++
 	runtime.tickExecutionUnitsUsed = saturatingAddUint64(runtime.tickExecutionUnitsUsed, usage.ExecutionUnits)

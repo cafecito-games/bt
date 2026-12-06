@@ -949,6 +949,10 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	instance *luascript.VM,
 	tick *Tick[B, E],
 	maxHostCalls int,
+	trampolineConfig luascript.Value,
+	argsValue luascript.Value,
+	contextFieldList luascript.Value,
+	bbFieldList luascript.Value,
 ) (Status, luascript.Usage, LuaFaultReason, string) {
 	bridge := node.leaf.bridge
 	blackboard := tick.Blackboard
@@ -979,8 +983,8 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	invocation := &luaInvocation[B, E]{
 		bridge:           bridge,
 		session:          session,
-		contextFieldList: luaFrozenStringList(bridge.allContextDataFieldNames()),
-		bbFieldList:      luaFrozenStringList(bridge.allBlackboardDataFieldNames()),
+		contextFieldList: contextFieldList,
+		bbFieldList:      bbFieldList,
 	}
 
 	treeReplaced := blackboard.shared != nil &&
@@ -1180,7 +1184,7 @@ func (node *luaLeafNode[B, E]) executeInVM(
 
 	bbHandle := luascript.Nil()
 	if bridge.hasHostBlackboardFields() {
-		bbHandle = bridge.blackboardHandleType.New(invocation)
+		bbHandle = instance.NewHandle(bridge.blackboardHandleType, invocation)
 	}
 
 	rollback := func() {
@@ -1192,11 +1196,11 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	result, callErr := instance.Call(
 		node.leaf.chunk,
 		luascript.CallOptions{},
-		bridge.contextHandleType.New(invocation),
+		instance.NewHandle(bridge.contextHandleType, invocation),
 		bbHandle,
-		bridge.buildTrampolineConfig(),
+		trampolineConfig,
 		luascript.FrozenTable(rawCallbacks),
-		node.argsValue,
+		argsValue,
 		luascript.Bool(false),
 	)
 	if callErr != nil {

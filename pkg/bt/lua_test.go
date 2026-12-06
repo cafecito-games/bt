@@ -590,3 +590,61 @@ func TestLuaCompileRejectsNonCallableChunk(t *testing.T) {
 	var compileErr *bt.LuaLeafCompileError
 	require.ErrorAs(t, err, &compileErr)
 }
+
+func BenchmarkLuaLeafTick(b *testing.B) {
+	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
+	bridge.Field(
+		"self_hp",
+		bt.LuaFieldDoc{Name: "self_hp", Type: "int32"},
+		luascript.Int(100),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			return luascript.Int(int64(session.Env().SelfHP))
+		},
+	)
+	registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:hp-threshold",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Params:     []bt.LuaLeafParamDescriptor{{Name: "minHP", Kind: bt.LuaLeafParamKindInt32}},
+		Source: []byte(`
+return function(ctx, args)
+	if ctx.self_hp < args.minHP or ctx.blackboard.alerted then
+		return "success"
+	end
+	return "failure"
+end
+`),
+	}
+	treeJSON := []byte(`{
+		"schema_version": 1,
+		"name": "bench",
+		"root": {"type": "lua:hp-threshold", "params": {"minHP": 30}}
+	}`)
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"bench.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(b, err)
+
+	root := set.MustBuild("bench", bt.Empty{})
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(b, err)
+
+	blackboard := &bt.Blackboard[ecsBlackboard]{Data: ecsBlackboard{HomeX: 5}}
+	env := &ecsEnv{SelfHP: 20}
+	tick := bt.Tick[ecsBlackboard, *ecsEnv]{
+		Blackboard: blackboard,
+		Env:        env,
+		Lua:        runtime,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for index := range b.N {
+		tick.Number = int64(index + 1)
+		if root.Tick(&tick) != bt.Success {
+			b.Fatal("expected success")
+		}
+	}
+}

@@ -118,13 +118,16 @@ func IsValidLuaLeafType(nodeType string) bool {
 }
 
 type compiledLuaLeaf[B, E any] struct {
-	descriptor  LuaLeafDescriptor
-	sourceName  string
-	chunk       *luascript.Chunk
-	bridge      *LuaBridge[B, E]
-	params      map[string]paramField
-	paramKeys   []string
-	stateSchema *compiledMemorySchema
+	descriptor       LuaLeafDescriptor
+	sourceName       string
+	chunk            *luascript.Chunk
+	bridge           *LuaBridge[B, E]
+	trampolineConfig luascript.Value
+	contextFieldList luascript.Value
+	bbFieldList      luascript.Value
+	params           map[string]paramField
+	paramKeys        []string
+	stateSchema      *compiledMemorySchema
 }
 
 // ValidateLuaLeaf validates and compiles a single Lua leaf descriptor against
@@ -157,8 +160,11 @@ func (registry *Registry[B, E, P]) compileLuaLeaves(
 
 	compiled := make(map[string]*compiledLuaLeaf[B, E], len(descriptors))
 	types := make([]string, 0, len(descriptors))
+	sharedConfig := bridge.buildTrampolineConfig()
+	sharedContextFields := luaFrozenStringList(bridge.allContextDataFieldNames())
+	sharedBBFields := luaFrozenStringList(bridge.allBlackboardDataFieldNames())
 	for index := range descriptors {
-		leaf, compileErr := registry.compileLuaLeaf(descriptors[index], bridge, probeVM)
+		leaf, compileErr := registry.compileLuaLeaf(descriptors[index], bridge, probeVM, sharedConfig, sharedContextFields, sharedBBFields)
 		if compileErr != nil {
 			return nil, nil, compileErr
 		}
@@ -180,6 +186,9 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 	descriptor LuaLeafDescriptor,
 	bridge *LuaBridge[B, E],
 	probeVM *luascript.VM,
+	trampolineConfig luascript.Value,
+	contextFieldList luascript.Value,
+	bbFieldList luascript.Value,
 ) (*compiledLuaLeaf[B, E], error) {
 	sourceName := descriptor.SourceName
 	if sourceName == "" {
@@ -329,13 +338,16 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 		SourceName: sourceName,
 	}
 	return &compiledLuaLeaf[B, E]{
-		descriptor:  clonedDescriptor,
-		sourceName:  sourceName,
-		chunk:       chunk,
-		bridge:      bridge,
-		params:      params,
-		paramKeys:   paramKeys,
-		stateSchema: stateSchema,
+		descriptor:       clonedDescriptor,
+		sourceName:       sourceName,
+		chunk:            chunk,
+		bridge:           bridge,
+		trampolineConfig: trampolineConfig,
+		contextFieldList: contextFieldList,
+		bbFieldList:      bbFieldList,
+		params:           params,
+		paramKeys:        paramKeys,
+		stateSchema:      stateSchema,
 	}, nil
 }
 
