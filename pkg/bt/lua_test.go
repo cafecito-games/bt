@@ -1,0 +1,592 @@
+// Copyright (c) 2026 Cafecito Games LLC
+// SPDX-License-Identifier: MIT
+
+package bt_test
+
+import (
+	"fmt"
+	"maps"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/cafecito-games/luascript/pkg/luascript"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cafecito-games/bt/pkg/bt"
+)
+
+type ecsBlackboard struct {
+	TargetID    uint64 `bt:"-"`
+	InternalKey int32  // untagged: never exposed to Lua
+	Alerted     bool   `bt:"alerted"`
+	Waypoint    int32  `bt:"waypoint"`
+	HomeX       int32  `bt:"home_x,readonly"`
+	Note        string `bt:"note,maxbytes=16"`
+}
+
+type ecsEnv struct {
+	SelfHP    int32
+	LiveIDs   map[uint64]bool
+	Emitted   []string
+	Committed bool
+}
+
+type entityRefCodec struct{}
+
+func (entityRefCodec) Type() bt.MemoryValueType { return "entity_ref" }
+func (entityRefCodec) AllowsStaticDefault() bool {
+	return false
+}
+func (entityRefCodec) Description() string {
+	return "Opaque entity reference validated against live entity IDs."
+}
+func (entityRefCodec) ValidateDefault(_ *bt.MemoryValue) error {
+	return fmt.Errorf("static defaults forbidden")
+}
+func (entityRefCodec) ToLua(session *bt.LuaSession[ecsBlackboard, *ecsEnv], value bt.MemoryValue) (luascript.Value, bool) {
+	entityID, ok := value.CustomValue.(uint64)
+	if !ok || !session.Env().LiveIDs[entityID] {
+		return luascript.Nil(), false
+	}
+	return luascript.String("ent_" + strconv.FormatUint(entityID, 10)), true
+}
+func (entityRefCodec) FromLua(session *bt.LuaSession[ecsBlackboard, *ecsEnv], value luascript.Value) (bt.MemoryValue, bool) {
+	raw, ok := value.AsString()
+	if !ok || !strings.HasPrefix(raw, "ent_") {
+		return bt.MemoryValue{}, false
+	}
+	entityID, err := strconv.ParseUint(strings.TrimPrefix(raw, "ent_"), 10, 64)
+	if err != nil || !session.Env().LiveIDs[entityID] {
+		return bt.MemoryValue{}, false
+	}
+	return *bt.CustomMemoryValue("entity_ref", entityID), true
+}
+
+func newECSRegistry(t *testing.T) *bt.Registry[ecsBlackboard, *ecsEnv, bt.Empty] {
+	t.Helper()
+	bridge, err := bt.NewLuaBridge[ecsBlackboard, *ecsEnv]()
+	require.NoError(t, err)
+	require.NoError(t, bridge.RegisterMemoryType(entityRefCodec{}))
+
+	bridge.Field(
+		"self_hp",
+		bt.LuaFieldDoc{Name: "self_hp", Type: "int32"},
+		luascript.Int(100),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			return luascript.Int(int64(session.Env().SelfHP))
+		},
+	)
+	bridge.BlackboardField(
+		"has_target",
+		bt.LuaFieldDoc{Name: "has_target", Type: "bool"},
+		luascript.Bool(false),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			return luascript.Bool(session.Blackboard().TargetID != 0)
+		},
+	)
+	bridge.BlackboardMethod(
+		"target_ref",
+		false,
+		bt.LuaFunctionDoc{Name: "blackboard.target_ref", Returns: "string|nil"},
+		luascript.Nil(),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *luascript.HostCall) (luascript.Value, error) {
+			if session.Blackboard().TargetID == 0 {
+				return luascript.Nil(), nil
+			}
+			return luascript.String("ent_" + strconv.FormatUint(session.Blackboard().TargetID, 10)), nil
+		},
+	)
+	bridge.Action(
+		"lock_target",
+		bt.LuaActionDoc{Name: "lock_target", Returns: "bool"},
+		luascript.Bool(false),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], call *luascript.HostCall) (luascript.Value, error) {
+			raw, err := call.ArgString(0)
+			if err != nil || !strings.HasPrefix(raw, "ent_") {
+				return luascript.Bool(false), nil
+			}
+			entityID, parseErr := strconv.ParseUint(strings.TrimPrefix(raw, "ent_"), 10, 64)
+			if parseErr != nil || !session.Env().LiveIDs[entityID] {
+				return luascript.Bool(false), nil
+			}
+			session.Blackboard().TargetID = entityID
+			session.Blackboard().Alerted = true
+			session.MarkBlackboardDirty()
+			session.StageIntent(func(env *ecsEnv) {
+				env.Emitted = append(env.Emitted, "locked:"+raw)
+			})
+			return luascript.Bool(true), nil
+		},
+	)
+	bridge.WithSessionHooks(bt.LuaSessionHooks[ecsBlackboard, *ecsEnv]{
+		OnCommit: func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], status bt.Status) {
+			if status != bt.Failure {
+				session.Env().Committed = true
+			}
+		},
+	})
+
+	registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]()
+	registry.SetLuaBridge(bridge)
+	require.NoError(t, registry.RegisterEnum(bt.EnumSpec{
+		Name: "stance",
+		Values: []bt.EnumValue{
+			{Value: "defensive", Label: "Defensive"},
+			{Value: "aggressive", Label: "Aggressive"},
+		},
+	}))
+	return registry
+}
+
+func TestECSBlackboardProjectionCacheInvalidationAndCustomMemory(t *testing.T) {
+	t.Parallel()
+
+	registry := newECSRegistry(t)
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:guard-decision",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Params: []bt.LuaLeafParamDescriptor{
+			{Name: "stance", Kind: bt.LuaLeafParamKindEnum, EnumRef: "stance"},
+		},
+		StateKeys: []bt.MemoryKeyDeclaration{
+			{Name: "visits", Type: bt.MemoryValueTypeInt32, Default: bt.Int32MemoryValue(0)},
+			{Name: "remembered_target", Type: "entity_ref"},
+		},
+		Source: []byte(`
+return function(ctx, args)
+	-- Untagged and "-" fields must stay invisible.
+	if ctx.blackboard.InternalKey ~= nil or ctx.blackboard.TargetID ~= nil then
+		return "failure"
+	end
+	-- Read-only host field cannot be written via set.
+	if ctx.blackboard.set("home_x", 99) then
+		return "failure"
+	end
+	-- Bounded string rejects overlong writes.
+	if ctx.blackboard.set("note", "this string is longer than 16 bytes") then
+		return "failure"
+	end
+
+	local before_alerted = ctx.blackboard.alerted
+	local before_has_target = ctx.blackboard.has_target
+	if before_alerted or before_has_target then
+		-- Second tick: check that state persisted and stale entity_ref reads as nil.
+		local visits = ctx.state.get("visits")
+		ctx.state.set("visits", visits + 1)
+		local remembered = ctx.state.get("remembered_target")
+		if remembered == nil then
+			ctx.blackboard.custom.set("target_lost", true)
+			return "failure"
+		end
+		return "success"
+	end
+
+	-- Mutating action invalidates Lua-side blackboard memo cache immediately.
+	if not ctx.lock_target("ent_42") then
+		return "failure"
+	end
+	if not ctx.blackboard.alerted or not ctx.blackboard.has_target then
+		return "failure"
+	end
+	if ctx.blackboard.target_ref() ~= "ent_42" then
+		return "failure"
+	end
+	if not ctx.blackboard.set("waypoint", 7) then
+		return "failure"
+	end
+	if ctx.blackboard.waypoint ~= 7 then
+		return "failure"
+	end
+	if not ctx.blackboard.set("note", args.stance) then
+		return "failure"
+	end
+	if not ctx.state.set("remembered_target", "ent_42") then
+		return "failure"
+	end
+	ctx.state.set("visits", ctx.state.get("visits") + 1)
+	ctx.blackboard.custom.set("phase", 2)
+	return "running"
+end
+`),
+	}
+
+	treeJSON := []byte(`{
+		"schema_version": 1,
+		"name": "ecs-guard",
+		"shared_blackboard_keys": [
+			{"name": "phase", "type": "int32", "default": 1},
+			{"name": "target_lost", "type": "bool", "default": false}
+		],
+		"root": {
+			"type": "lua:guard-decision",
+			"params": { "stance": "aggressive" }
+		}
+	}`)
+
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"ecs-guard.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	root := set.MustBuild("ecs-guard", bt.Empty{})
+	assert.True(t, bt.ContainsLuaLeaf(root))
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	blackboard := &bt.Blackboard[ecsBlackboard]{
+		Data: ecsBlackboard{HomeX: 10, InternalKey: 999},
+	}
+
+	// Tick 1: entity 42 is live; leaf locks target, writes host fields, shared memory, and node state.
+	env1 := &ecsEnv{SelfHP: 80, LiveIDs: map[uint64]bool{42: true}}
+	status := root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+		Number:     1,
+		Blackboard: blackboard,
+		Env:        env1,
+		Lua:        runtime,
+	})
+	assert.Equal(t, bt.Running, status)
+	assert.Empty(t, runtime.Faults())
+	assert.Equal(t, uint64(42), blackboard.Data.TargetID)
+	assert.True(t, blackboard.Data.Alerted)
+	assert.Equal(t, int32(7), blackboard.Data.Waypoint)
+	assert.Equal(t, "aggressive", blackboard.Data.Note)
+	assert.Equal(t, []string{"locked:ent_42"}, env1.Emitted)
+	assert.True(t, env1.Committed)
+
+	phaseVal, ok := blackboard.GetSharedValue("phase")
+	require.True(t, ok)
+	assert.Equal(t, int64(2), phaseVal.Int64Value)
+
+	// Tick 2: entity 42 is no longer live -> remembered_target reads nil -> leaf returns Failure,
+	// committing target_lost=true and visits=2 while discarding intents.
+	env2 := &ecsEnv{SelfHP: 80, LiveIDs: map[uint64]bool{}}
+	status = root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+		Number:     2,
+		Blackboard: blackboard,
+		Env:        env2,
+		Lua:        runtime,
+	})
+	assert.Equal(t, bt.Failure, status)
+	assert.Empty(t, runtime.Faults())
+	assert.False(t, env2.Committed)
+
+	lostVal, ok := blackboard.GetSharedValue("target_lost")
+	require.True(t, ok)
+	assert.True(t, lostVal.BoolValue)
+
+	visitsVal, ok := blackboard.NodeState("root").Get("visits")
+	require.True(t, ok)
+	assert.Equal(t, int64(2), visitsVal.Int64Value)
+}
+
+func TestLuaFaultRollsBackAllStagedState(t *testing.T) {
+	t.Parallel()
+
+	registry := newECSRegistry(t)
+	faultingLeaf := bt.LuaLeafDescriptor{
+		Type:       "lua:fault-after-mutate",
+		APIVersion: bt.LuaLeafAPIVersion,
+		StateKeys: []bt.MemoryKeyDeclaration{
+			{Name: "counter", Type: bt.MemoryValueTypeInt32, Default: bt.Int32MemoryValue(0)},
+		},
+		Source: []byte(`
+return function(ctx, args)
+	ctx.lock_target("ent_7")
+	ctx.blackboard.set("waypoint", 55)
+	ctx.blackboard.custom.set("phase", 9)
+	ctx.state.set("counter", 99)
+	if args.mode == "error" then
+		error("boom")
+	elseif args.mode == "bad_status" then
+		return "maybe"
+	elseif args.mode == "frozen" then
+		ctx.blackboard.waypoint = 123
+	elseif args.mode == "infinite" then
+		while true do end
+	end
+	return "success"
+end
+`),
+		Params: []bt.LuaLeafParamDescriptor{
+			{Name: "mode", Kind: bt.LuaLeafParamKindString},
+		},
+	}
+
+	modes := []struct {
+		mode       string
+		wantReason bt.LuaFaultReason
+	}{
+		{mode: "error", wantReason: bt.LuaFaultRuntimeError},
+		{mode: "bad_status", wantReason: bt.LuaFaultInvalidStatus},
+		{mode: "frozen", wantReason: bt.LuaFaultRuntimeError},
+		{mode: "infinite", wantReason: bt.LuaFaultExecutionLimitExceeded},
+	}
+
+	for _, testCase := range modes {
+		t.Run(testCase.mode, func(t *testing.T) {
+			t.Parallel()
+			treeJSON := fmt.Appendf(nil, `{
+				"schema_version": 1,
+				"name": "fault-test",
+				"shared_blackboard_keys": [{"name": "phase", "type": "int32", "default": 1}],
+				"root": {"type": "lua:fault-after-mutate", "params": {"mode": %q}}
+			}`, testCase.mode)
+
+			set, err := registry.CompileTreeSet(
+				map[string][]byte{"fault-test.json": treeJSON},
+				bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{faultingLeaf}},
+			)
+			require.NoError(t, err)
+
+			limits := bt.DefaultLuaLimits()
+			limits.MaxExecutionUnitsPerCall = 3000
+			runtime, err := bt.NewLuaRuntime(limits)
+			require.NoError(t, err)
+
+			blackboard := &bt.Blackboard[ecsBlackboard]{Data: ecsBlackboard{Waypoint: 3}}
+			env := &ecsEnv{LiveIDs: map[uint64]bool{7: true}}
+			root := set.MustBuild("fault-test", bt.Empty{})
+
+			status := root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+				Number:     1,
+				Blackboard: blackboard,
+				Env:        env,
+				Lua:        runtime,
+			})
+			assert.Equal(t, bt.Failure, status)
+			assert.Equal(t, uint64(0), blackboard.Data.TargetID)
+			assert.False(t, blackboard.Data.Alerted)
+			assert.Equal(t, int32(3), blackboard.Data.Waypoint)
+			assert.Nil(t, blackboard.Shared())
+			assert.Nil(t, blackboard.NodeState("root"))
+			assert.Empty(t, env.Emitted)
+			assert.False(t, env.Committed)
+
+			faults := runtime.Faults()
+			require.Len(t, faults, 1)
+			assert.Equal(t, testCase.wantReason, faults[0].Reason)
+		})
+	}
+}
+
+func TestSimpleBlackboardPerNodeStateIsolationAndDynamicPolicy(t *testing.T) {
+	t.Parallel()
+
+	bridge := bt.MustNewLuaBridge[bt.Empty, bt.Empty]().
+		WithMemoryPolicy(bt.MemoryPolicyBoundedDynamic).
+		WithMaxSharedKeys(2)
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:step-counter",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Params: []bt.LuaLeafParamDescriptor{
+			{Name: "slot", Kind: bt.LuaLeafParamKindString},
+			{Name: "checkOverflow", Kind: bt.LuaLeafParamKindBool},
+		},
+		StateKeys: []bt.MemoryKeyDeclaration{
+			{Name: "count", Type: bt.MemoryValueTypeInt32, Default: bt.Int32MemoryValue(0)},
+		},
+		Source: []byte(`
+return function(ctx, args)
+	local next_count = ctx.state.get("count") + 1
+	ctx.state.set("count", next_count)
+	ctx.blackboard.set(args.slot, next_count)
+	-- Third dynamic key should be rejected once both slots are populated (maxSharedKeys == 2).
+	if args.checkOverflow and ctx.blackboard.set("overflow_key", 1) then
+		return "failure"
+	end
+	return "success"
+end
+`),
+	}
+
+	treeJSON := []byte(`{
+		"schema_version": 1,
+		"name": "two-counters",
+		"root": {
+			"type": "Sequence",
+			"children": [
+				{"type": "lua:step-counter", "params": {"slot": "first_slot", "checkOverflow": false}},
+				{"type": "lua:step-counter", "params": {"slot": "second_slot", "checkOverflow": true}}
+			]
+		}
+	}`)
+
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"two-counters.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	root := set.MustBuild("two-counters", bt.Empty{})
+	blackboard := bt.NewSimpleBlackboard()
+	firstKey := bt.NewKey[int64]("first_slot")
+	secondKey := bt.NewKey[int64]("second_slot")
+
+	// Seed first_slot before first tick to verify host-seeded values survive initialization.
+	bt.Set(blackboard, firstKey, 10)
+
+	status := root.Tick(&bt.Tick[bt.Empty, bt.Empty]{
+		Number:     1,
+		Blackboard: blackboard,
+	})
+	assert.Equal(t, bt.Success, status)
+
+	firstVal, ok := bt.Get(blackboard, firstKey)
+	require.True(t, ok)
+	assert.Equal(t, int64(1), firstVal)
+
+	secondVal, ok := bt.Get(blackboard, secondKey)
+	require.True(t, ok)
+	assert.Equal(t, int64(1), secondVal)
+
+	// Both node instances hold independent state scopes.
+	assert.NotNil(t, blackboard.NodeState("root.children[0]"))
+	assert.NotNil(t, blackboard.NodeState("root.children[1]"))
+}
+
+type mapHostBoard struct {
+	Tags map[string]string
+}
+
+func (board mapHostBoard) Stage() (mapHostBoard, func(*mapHostBoard)) {
+	copied := make(map[string]string, len(board.Tags))
+	maps.Copy(copied, board.Tags)
+	staged := mapHostBoard{Tags: copied}
+	return staged, func(destination *mapHostBoard) {
+		destination.Tags = staged.Tags
+	}
+}
+
+func TestCustomStagerRollback(t *testing.T) {
+	t.Parallel()
+
+	bridge := bt.MustNewLuaBridge[mapHostBoard, bt.Empty]()
+	bridge.Action(
+		"set_tag",
+		bt.LuaActionDoc{Name: "set_tag", Returns: "bool"},
+		luascript.Bool(false),
+		func(session *bt.LuaSession[mapHostBoard, bt.Empty], call *luascript.HostCall) (luascript.Value, error) {
+			key, err := call.ArgString(0)
+			if err != nil {
+				return luascript.Bool(false), nil
+			}
+			val, err := call.ArgString(1)
+			if err != nil {
+				return luascript.Bool(false), nil
+			}
+			session.Blackboard().Tags[key] = val
+			session.MarkBlackboardDirty()
+			return luascript.Bool(true), nil
+		},
+	)
+	registry := bt.NewRegistry[mapHostBoard, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:tagger",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Params:     []bt.LuaLeafParamDescriptor{{Name: "fail", Kind: bt.LuaLeafParamKindBool}},
+		Source: []byte(`
+return function(ctx, args)
+	ctx.set_tag("mood", "angry")
+	if args.fail then
+		error("abort")
+	end
+	return "success"
+end
+`),
+	}
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{
+			"fail.json": []byte(`{"schema_version":1,"name":"fail","root":{"type":"lua:tagger","params":{"fail":true}}}`),
+			"ok.json":   []byte(`{"schema_version":1,"name":"ok","root":{"type":"lua:tagger","params":{"fail":false}}}`),
+		},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	blackboard := &bt.Blackboard[mapHostBoard]{Data: mapHostBoard{Tags: map[string]string{"mood": "calm"}}}
+	assert.Equal(t, bt.Failure, set.MustBuild("fail", bt.Empty{}).Tick(&bt.Tick[mapHostBoard, bt.Empty]{Number: 1, Blackboard: blackboard}))
+	assert.Equal(t, "calm", blackboard.Data.Tags["mood"])
+
+	assert.Equal(t, bt.Success, set.MustBuild("ok", bt.Empty{}).Tick(&bt.Tick[mapHostBoard, bt.Empty]{Number: 2, Blackboard: blackboard}))
+	assert.Equal(t, "angry", blackboard.Data.Tags["mood"])
+}
+
+func TestLuaLeafConcurrentExecution(t *testing.T) {
+	t.Parallel()
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]()
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:inc",
+		APIVersion: bt.LuaLeafAPIVersion,
+		StateKeys:  []bt.MemoryKeyDeclaration{{Name: "n", Type: bt.MemoryValueTypeInt32, Default: bt.Int32MemoryValue(0)}},
+		Source: []byte(`
+return function(ctx, args)
+	local n = ctx.state.get("n") + 1
+	ctx.state.set("n", n)
+	ctx.blackboard.set("total", n)
+	return "success"
+end
+`),
+	}
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{
+			"inc.json": []byte(`{
+				"schema_version": 1,
+				"name": "inc",
+				"shared_blackboard_keys": [{"name": "total", "type": "int32", "default": 0}],
+				"root": {"type": "lua:inc"}
+			}`),
+		},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	var waitGroup sync.WaitGroup
+	for worker := range 8 {
+		waitGroup.Add(1)
+		go func(workerID int) {
+			defer waitGroup.Done()
+			root := set.MustBuild("inc", bt.Empty{})
+			runtime, rtErr := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+			if !assert.NoError(t, rtErr) {
+				return
+			}
+			blackboard := bt.NewSimpleBlackboard()
+			for tickIndex := int64(1); tickIndex <= 5; tickIndex++ {
+				status := root.Tick(&bt.Tick[bt.Empty, bt.Empty]{
+					Number:     tickIndex + int64(workerID*10),
+					Blackboard: blackboard,
+					Lua:        runtime,
+				})
+				assert.Equal(t, bt.Success, status)
+			}
+			totalVal, ok := blackboard.GetSharedValue("total")
+			if assert.True(t, ok) {
+				assert.Equal(t, int64(5), totalVal.Int64Value)
+			}
+		}(worker)
+	}
+	waitGroup.Wait()
+}
+
+func TestLuaCompileRejectsNonCallableChunk(t *testing.T) {
+	t.Parallel()
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]()
+	err := registry.ValidateLuaLeaf(bt.LuaLeafDescriptor{
+		Type:       "lua:not-a-func",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source:     []byte(`return 42`),
+	})
+	var compileErr *bt.LuaLeafCompileError
+	require.ErrorAs(t, err, &compileErr)
+}
