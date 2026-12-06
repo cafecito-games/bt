@@ -172,6 +172,28 @@ A read-only blackboard group can hold `*B` from its resolver, as
 `SquadFields` does. A group that writes cannot, since that would leave a route
 that never marks dirty.
 
+#### Native Go nodes reach the same state by a different door
+
+Everything above is the sandbox's view of `B`: filtered to the fields you
+expose, charged per call, staged into a copy and committed only when the leaf
+returns a valid status. A native Go node is trusted and runs outside that
+transaction, so it reads and writes `B` directly:
+
+```go
+func (node *TrackTarget) Tick(tick *bt.Tick[Squad, *World]) bt.Status {
+	squad := tick.HostBlackboard() // *Squad, live state
+	squad.Alerts++                 // lands immediately, uncharged
+	return bt.Success
+}
+```
+
+Use `tick.HostBlackboard()` rather than taking a local of
+`tick.Blackboard.Data`. `Data` is held by value, so a local taken from it is a
+copy; writes through the copy are discarded, and neither the compiler nor
+`go vet` reports it. Direct field access such as
+`tick.Blackboard.Data.Alerts++` is fine — it goes through the pointer — but the
+local is the shape a node usually wants and the one that goes wrong quietly.
+
 Structs you return become records with their own editor class, and their field
 comments become field documentation:
 

@@ -330,3 +330,29 @@ func TestTypedBlackboardKeys(t *testing.T) {
 	require.NotNil(t, declaration.Default)
 	assert.Equal(t, int64(1), declaration.Default.Int64Value)
 }
+
+// TestHostBlackboardIsLiveState pins why native nodes should reach the host
+// blackboard through Tick.HostBlackboard: Blackboard.Data is held by value, so
+// a local taken from it is a copy that silently discards writes.
+func TestHostBlackboardIsLiveState(t *testing.T) {
+	t.Parallel()
+
+	type squad struct{ Alerts int32 }
+	blackboard := &bt.Blackboard[squad]{}
+	tick := &bt.Tick[squad, bt.Empty]{Blackboard: blackboard}
+
+	// Field access through the blackboard pointer lands.
+	tick.Blackboard.Data.Alerts = 7
+	require.Equal(t, int32(7), blackboard.Data.Alerts)
+
+	// A local taken by value compiles and loses the write.
+	copied := tick.Blackboard.Data
+	copied.Alerts = 99
+	assert.Equal(t, int32(7), blackboard.Data.Alerts, "the write went to a copy")
+
+	// HostBlackboard hands back live state, so the same line is correct.
+	host := tick.HostBlackboard()
+	host.Alerts = 42
+	assert.Equal(t, int32(42), blackboard.Data.Alerts)
+	assert.Same(t, &blackboard.Data, tick.HostBlackboard())
+}
