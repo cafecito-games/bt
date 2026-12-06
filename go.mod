@@ -3,7 +3,7 @@ module github.com/cafecito-games/bt
 go 1.26.0
 
 require (
-	github.com/cafecito-games/luascript v0.5.0
+	github.com/cafecito-games/luascript v0.5.1
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/tools v0.53.0
