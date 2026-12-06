@@ -696,6 +696,86 @@ end
 	assert.Equal(t, "alerted,custom,home_x,note,read,set,waypoint", bbKeys.StringValue)
 }
 
+func TestLuaPairsOnlyResolvesVisitedValues(t *testing.T) {
+	t.Parallel()
+
+	var visitedContext, unreadContext, unreadBlackboard, shadowedBlackboard int
+	bridge := bt.MustNewLuaBridge[bt.Empty, bt.Empty]()
+	bridge.Field("a_first", bt.LuaFieldDoc{}, luascript.Bool(false), func(*bt.LuaSession[bt.Empty, bt.Empty]) luascript.Value {
+		visitedContext++
+		return luascript.Bool(false)
+	})
+	bridge.Field("z_unread", bt.LuaFieldDoc{}, luascript.Int(1), func(*bt.LuaSession[bt.Empty, bt.Empty]) luascript.Value {
+		unreadContext++
+		return luascript.Int(1)
+	})
+	bridge.BlackboardField("z_unread", bt.LuaFieldDoc{}, luascript.Int(1), func(*bt.LuaSession[bt.Empty, bt.Empty]) luascript.Value {
+		unreadBlackboard++
+		return luascript.Int(1)
+	})
+	bridge.BlackboardField("lookup", bt.LuaFieldDoc{}, luascript.Int(1), func(*bt.LuaSession[bt.Empty, bt.Empty]) luascript.Value {
+		shadowedBlackboard++
+		return luascript.Int(1)
+	})
+	bridge.BlackboardMethod("lookup", false, bt.LuaFunctionDoc{}, luascript.Bool(true), func(*bt.LuaSession[bt.Empty, bt.Empty], *bt.HostCall) (luascript.Value, error) {
+		return luascript.Bool(true), nil
+	})
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:pairs-early-exit",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+local function first_entry(proxy)
+	for key, value in pairs(proxy) do
+		assert(value == proxy[key])
+		return key, value
+	end
+end
+
+return function(ctx)
+	local key, value = first_entry(ctx)
+	assert(key == "a_first" and value == false)
+
+	local blackboard = ctx.blackboard
+	local bb_key, bb_value = first_entry(blackboard)
+	assert(bb_key == "custom" and bb_value == blackboard.custom)
+	for next_key, next_value in pairs(blackboard) do
+		if next_key == "lookup" then
+			assert(next_value == blackboard.lookup and next_value())
+			return "success"
+		end
+	end
+	return "failure"
+end
+`),
+	}
+	treeJSON := []byte(`{
+		"schema_version": 1,
+		"name": "pairs-early-exit",
+		"root": {"type": "lua:pairs-early-exit"}
+	}`)
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"pairs-early-exit.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+	status := set.MustBuild("pairs-early-exit", bt.Empty{}).Tick(&bt.Tick[bt.Empty, bt.Empty]{
+		Number:     1,
+		Blackboard: &bt.Blackboard[bt.Empty]{},
+		Lua:        runtime,
+	})
+	require.Empty(t, runtime.Faults())
+	require.Equal(t, bt.Success, status)
+	assert.Equal(t, 1, visitedContext)
+	assert.Zero(t, unreadContext)
+	assert.Zero(t, unreadBlackboard)
+	assert.Zero(t, shadowedBlackboard)
+}
+
 func BenchmarkLuaLeafTick(b *testing.B) {
 	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
 	bridge.Field(
