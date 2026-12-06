@@ -77,4 +77,4 @@
 ---@field boost fun(stat: BT.Stat): boolean Boost stages a buff on stat for the acting entity.
 ---@field boost_unless fun(stat: BT.Stat, filter: BT.EffectFilter): boolean BoostUnless stages a buff on stat unless the target already carries an effect the filter matches, so a leaf can express a guard without two round trips.
 ---@field flee fun(): boolean Flee stages a retreat toward the spawn anchor.
----@field retreat fun(steps: integer): boolean Retreat stages a withdrawal of steps tiles toward the spawn anchor.
+---@field retreat fun(steps?: integer): boolean Retreat stages a withdrawal toward the spawn anchor.

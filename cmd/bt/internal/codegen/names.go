@@ -43,23 +43,45 @@ var parameterDocLine = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*):\s+(\S.*)$`
 // lines in its doc comment. A line naming a real parameter documents it; every
 // other line belongs to the description.
 func splitParameterDocs(doc string, parameterNames []string) (string, map[string]string) {
-	known := make(map[string]bool, len(parameterNames))
+	// A line may name the parameter either as Go spells it or as Lua sees it,
+	// since the Lua name is what the author is documenting for designers.
+	known := make(map[string]string, 2*len(parameterNames))
 	for _, name := range parameterNames {
-		if name != "" {
-			known[name] = true
+		if name == "" {
+			continue
 		}
+		known[name] = name
+		known[snakeCase(name)] = name
 	}
 
 	descriptions := map[string]string{}
 	var descriptionLines []string
+	// A parameter description runs until a blank line, so one too long for a
+	// single comment line wraps instead of spilling into the member's own
+	// description.
+	continuing := ""
 	for line := range strings.SplitSeq(doc, "\n") {
 		trimmed := strings.TrimSpace(line)
-		match := parameterDocLine.FindStringSubmatch(trimmed)
-		if match != nil && known[match[1]] {
-			descriptions[match[1]] = strings.TrimSpace(match[2])
+		if match := parameterDocLine.FindStringSubmatch(trimmed); match != nil {
+			if goName, isParameter := known[match[1]]; isParameter {
+				descriptions[goName] = strings.TrimSpace(match[2])
+				continuing = goName
+				continue
+			}
+		}
+		if trimmed == "" {
+			continuing = ""
+			descriptionLines = append(descriptionLines, trimmed)
+			continue
+		}
+		if continuing != "" {
+			descriptions[continuing] += " " + trimmed
 			continue
 		}
 		descriptionLines = append(descriptionLines, trimmed)
+	}
+	for name, description := range descriptions {
+		descriptions[name] = strings.Join(strings.Fields(description), " ")
 	}
 	return strings.Join(strings.Fields(strings.Join(descriptionLines, " ")), " "), descriptions
 }

@@ -626,20 +626,24 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 	bridge.Action("retreat", bt.LuaActionDoc{
 		Name: "retreat",
 		Parameters: []bt.LuaFunctionParamDoc{
-			{Name: "steps", Type: "int32", Nullable: false, Description: "how many tiles to fall back."},
+			{Name: "steps", Type: "int32", Nullable: false, Description: "how many tiles to fall back; omit to fall back one tile.", Optional: true},
 		},
 		Returns:     "bool",
-		Description: "Retreat stages a withdrawal of steps tiles toward the spawn anchor.",
+		Description: "Retreat stages a withdrawal toward the spawn anchor.",
 	}, luascript.Bool(false),
 		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
-			arg0, err := call.ArgInt(0)
-			if err != nil {
-				return luascript.Nil(), err
+			var arg0 bt.Optional[int32]
+			if !call.Arg(0).IsNil() {
+				supplied, err := call.ArgInt(0)
+				if err != nil {
+					return luascript.Nil(), err
+				}
+				if supplied < -2147483648 || supplied > 2147483647 {
+					return luascript.Nil(), fmt.Errorf("argument #%d: integer %d is outside [%d, %d]", 1, supplied, -2147483648, 2147483647)
+				}
+				arg0 = bt.NewOptional(int32(supplied))
 			}
-			if arg0 < -2147483648 || arg0 > 2147483647 {
-				return luascript.Nil(), fmt.Errorf("argument #%d: integer %d is outside [%d, %d]", 1, arg0, -2147483648, 2147483647)
-			}
-			result := resolve(session).Retreat(bt.SessionIntents(session), int32(arg0))
+			result := resolve(session).Retreat(bt.SessionIntents(session), arg0)
 			return luascript.Bool(result), nil
 		})
 }

@@ -236,15 +236,16 @@ func (a *Actions) Flee(stage bt.Intents[*World]) bool {
 	return true
 }
 
-// Retreat stages a withdrawal of steps tiles toward the spawn anchor.
+// Retreat stages a withdrawal toward the spawn anchor.
 //
-// steps: how many tiles to fall back.
-func (a *Actions) Retreat(stage bt.Intents[*World], steps int32) bool {
-	if steps <= 0 {
+// steps: how many tiles to fall back; omit to fall back one tile.
+func (a *Actions) Retreat(stage bt.Intents[*World], steps bt.Optional[int32]) bool {
+	tiles := steps.Or(1)
+	if tiles <= 0 {
 		return false
 	}
 	stage.Do(func(world *World) {
-		world.RetreatSteps += steps
+		world.RetreatSteps += tiles
 	})
 	return true
 }

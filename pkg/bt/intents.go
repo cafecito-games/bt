@@ -183,3 +183,35 @@ func NewHandle[T any](value *T) Handle[T] {
 func (handle Handle[T]) Value() *T {
 	return handle.value
 }
+
+// Optional marks a trailing parameter a leaf may leave out entirely.
+//
+// It is not the same as a nullable parameter: a pointer parameter must still be
+// passed, and passing nil is a choice the leaf makes. An Optional parameter may
+// be absent from the call, which is what LuaLS writes as a trailing "?".
+//
+// Every Optional parameter must come after every required one, since a Lua call
+// can only omit arguments from the end.
+type Optional[T any] struct {
+	value   T
+	present bool
+}
+
+// NewOptional wraps a supplied value. Generated bindings call it; hosts rarely
+// need to.
+func NewOptional[T any](value T) Optional[T] {
+	return Optional[T]{value: value, present: true}
+}
+
+// Get returns the value and whether the leaf supplied one.
+func (optional Optional[T]) Get() (T, bool) {
+	return optional.value, optional.present
+}
+
+// Or returns the value the leaf supplied, or fallback when it supplied none.
+func (optional Optional[T]) Or(fallback T) T {
+	if !optional.present {
+		return fallback
+	}
+	return optional.value
+}

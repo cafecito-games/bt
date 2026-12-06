@@ -342,6 +342,9 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 				// but must still be passed.
 				fmt.Fprintf(buffer, "\t\t\t{Name: %q, Type: %q, Nullable: %t, Description: %q",
 					parameter.LuaName, parameter.Type.API, parameter.Type.Nullable, parameter.Description)
+				if parameter.Type.Optional {
+					fmt.Fprintf(buffer, ", Optional: true")
+				}
 				if parameter.Type.Record != "" {
 					fmt.Fprintf(buffer, ", Class: %q, Fields: %sFields()",
 						parameter.Type.Record, lowerFirst(parameter.Type.Record))
@@ -407,6 +410,26 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 				}
 				// A named string enum arrives as a Lua string.
 				decoder = "ArgString"
+			}
+			if parameter.Type.Optional {
+				fmt.Fprintf(buffer, "\t\t\tvar %s %s\n", local, parameter.Type.GoName)
+				fmt.Fprintf(buffer, "\t\t\tif !call.Arg(%d).IsNil() {\n", luaIndex)
+				fmt.Fprintf(buffer, "\t\t\t\tsupplied, err := call.%s(%d)\n", decoder, luaIndex)
+				fmt.Fprintf(buffer, "\t\t\t\tif err != nil {\n\t\t\t\t\treturn luascript.Nil(), err\n\t\t\t\t}\n")
+				if narrows(parameter.Type) {
+					fmt.Fprintf(buffer, "\t\t\t\tif supplied < %d || supplied > %d {\n",
+						parameter.Type.Minimum, parameter.Type.Maximum)
+					fmt.Fprintf(buffer,
+						"\t\t\t\t\treturn luascript.Nil(), fmt.Errorf(\"argument #%%d: integer %%d is outside [%%d, %%d]\", %d, supplied, %d, %d)\n",
+						luaIndex+1, parameter.Type.Minimum, parameter.Type.Maximum)
+					fmt.Fprintf(buffer, "\t\t\t\t}\n")
+				}
+				inner := strings.TrimSuffix(strings.TrimPrefix(parameter.Type.GoName, "bt.Optional["), "]")
+				fmt.Fprintf(buffer, "\t\t\t\t%s = bt.NewOptional(%s(supplied))\n", local, inner)
+				fmt.Fprintf(buffer, "\t\t\t}\n")
+				arguments = append(arguments, local)
+				luaIndex++
+				continue
 			}
 			fmt.Fprintf(buffer, "\t\t\t%s, err := call.%s(%d)\n\t\t\tif err != nil {\n\t\t\t\treturn luascript.Nil(), err\n\t\t\t}\n",
 				local, decoder, luaIndex)

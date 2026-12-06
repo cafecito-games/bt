@@ -104,6 +104,9 @@ type Type struct {
 	// Handle marks a record parameter wrapped in bt.Handle, which Lua must pass
 	// back as a value the host produced rather than author as a table literal.
 	Handle bool
+	// Optional marks a trailing parameter wrapped in bt.Optional, which a leaf
+	// may leave out of the call entirely.
+	Optional bool
 	// Minimum and Maximum bound an integer value to the Go type's own range, so
 	// an argument Lua supplies outside it is refused instead of truncated.
 	// Both are zero for a non-integer type.

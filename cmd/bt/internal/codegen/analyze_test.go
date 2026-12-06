@@ -123,3 +123,11 @@ func TestEmitRejectsAListInsideATableALeafAuthors(t *testing.T) {
 	assert.Contains(t, err.Error(), "is a list of Tag inside a table a leaf authors")
 	assert.Contains(t, err.Error(), "bt.Handle[Filter]")
 }
+
+func TestAnalyzeRejectsARequiredParameterAfterAnOptionalOne(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/optionalorder", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "every optional parameter must come last")
+}

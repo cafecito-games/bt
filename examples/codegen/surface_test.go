@@ -724,3 +724,44 @@ end`)
 	require.Len(t, faults, 1)
 	assert.Contains(t, faults[0].Detail, "EffectFilter.mode: required, and the table omits it")
 }
+
+// TestGeneratedOptionalParameterMayBeOmitted pins what `steps?: integer` means:
+// a leaf may leave the argument out, and the host sees that it did rather than
+// receiving a zero it cannot tell from a deliberate one.
+func TestGeneratedOptionalParameterMayBeOmitted(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		call     string
+		expected int32
+	}{
+		{name: "omitted falls back", call: "ctx.retreat()", expected: 1},
+		{name: "nil falls back too", call: "ctx.retreat(nil)", expected: 1},
+		{name: "supplied is used", call: "ctx.retreat(4)", expected: 4},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			world := &codegen.World{}
+			status, faults := runLiteralLeaf(t, world,
+				"return function(ctx)\n\t"+testCase.call+"\n\treturn \"success\"\nend")
+			require.Empty(t, faults)
+			assert.Equal(t, bt.Success, status)
+			assert.Equal(t, testCase.expected, world.RetreatSteps)
+		})
+	}
+
+	t.Run("a supplied value is still range-checked", func(t *testing.T) {
+		t.Parallel()
+		world := &codegen.World{}
+		status, faults := runLiteralLeaf(t, world, `return function(ctx)
+	ctx.retreat(4294967296)
+	return "success"
+end`)
+		assert.Equal(t, bt.Failure, status)
+		require.Len(t, faults, 1)
+		assert.Contains(t, faults[0].Detail, "integer 4294967296 is outside [-2147483648, 2147483647]")
+		assert.Zero(t, world.RetreatSteps)
+	})
+}

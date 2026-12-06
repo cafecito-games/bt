@@ -365,6 +365,29 @@ tracked.
 Plain is the default because it is what designers write; the wrapper marks the
 stricter case, where the record stands for something the host granted.
 
+### Omittable parameters
+
+A pointer parameter must still be passed; `nil` is a choice the leaf makes. For
+one a leaf may leave out of the call, wrap it in `bt.Optional`:
+
+```go
+// Retreat stages a withdrawal toward the spawn anchor.
+//
+// steps: how many tiles to fall back; omit to fall back one tile.
+func (a *Actions) Retreat(stage bt.Intents[*World], steps bt.Optional[int32]) bool {
+    tiles := steps.Or(1)
+    ...
+}
+```
+
+```lua
+---@field retreat fun(steps?: integer): boolean
+```
+
+`Or` supplies the default, and `Get` returns the value with whether the leaf
+supplied one, for a default the host cannot express as a value. Every optional
+parameter must come last, since a Lua call omits arguments only from the end.
+
 ## Step 2 — Generate the bridge
 
 ```sh
@@ -640,6 +663,8 @@ surface that disagrees with its own documentation.
 | `bt.BlackboardWriter` outside a blackboard method group | Only a blackboard method writes the host blackboard |
 | `bt.Handle` wrapping anything but a projected record | There is no handle for a scalar to arrive as |
 | A nested list of records in a table a leaf writes | Half-decoding it would drop entries without saying so |
+| `bt.Optional` wrapping a record | A record parameter is already absent when the table omits it |
+| A required parameter after a `bt.Optional` one | Lua omits arguments only from the end, so it could never be reached |
 
 ## Current limits
 
@@ -647,8 +672,6 @@ surface that disagrees with its own documentation.
 
 - **arbitrary host handles** — only a projected record round-trips; an opaque
   host object with its own methods still needs hand-written registration
-- **optional parameters** — a parameter may be nullable, but every parameter
-  must still be passed
 - **a list inside a table a leaf writes** — a nested list of records is refused
   rather than half-decoded; take the list as its own parameter, or accept the
   record as `bt.Handle[T]`

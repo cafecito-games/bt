@@ -28,6 +28,9 @@ const blackboardWriterTypeName = "BlackboardWriter"
 // value instead of authoring as a table literal.
 const handleTypeName = "Handle"
 
+// optionalTypeName wraps a trailing parameter a leaf may leave out.
+const optionalTypeName = "Optional"
+
 // intentsTypeName is the staging handle a generated action method receives.
 // Mutating the host environment directly would escape the engine's commit
 // semantics, so an action stages through this instead.
@@ -511,6 +514,7 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 
 	seen := map[Injection]bool{}
 	sawLuaParam := false
+	sawOptionalParam := false
 	for index := range signature.Params().Len() {
 		parameter := signature.Params().At(index)
 		if signature.Variadic() && index == signature.Params().Len()-1 {
@@ -571,6 +575,17 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 		resolved, err := a.resolveType(parameter.Type(), docKey+" parameter "+parameter.Name())
 		if err != nil {
 			return nil, err
+		}
+		// A Lua call omits arguments only from the end, so a required parameter
+		// after an optional one could never be reached.
+		if sawOptionalParam && !resolved.Optional {
+			return nil, fmt.Errorf(
+				"bt codegen: %s takes required parameter %s after a bt.Optional one; Lua omits "+
+					"arguments only from the end, so every optional parameter must come last",
+				docKey, parameter.Name())
+		}
+		if resolved.Optional {
+			sawOptionalParam = true
 		}
 		name := parameter.Name()
 		if name == "" {
@@ -656,6 +671,20 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 		inner.Nullable = true
 		inner.Handle = true
 		inner.GoName = "bt.Handle[" + inner.Record + "]"
+		return inner, nil
+	}
+	if wrapped, isOptional := a.handleTypeArgument(goType, optionalTypeName); isOptional {
+		inner, err := a.resolveType(wrapped, context)
+		if err != nil {
+			return Type{}, err
+		}
+		if inner.Record != "" {
+			return Type{}, fmt.Errorf(
+				"bt codegen: %s wraps record %s in bt.Optional, which wraps only a scalar; a record "+
+					"parameter is already absent when the table omits it", context, inner.Record)
+		}
+		inner.Optional = true
+		inner.GoName = "bt.Optional[" + inner.GoName + "]"
 		return inner, nil
 	}
 	if pointer, isPointer := goType.(*types.Pointer); isPointer {
