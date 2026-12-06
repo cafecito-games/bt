@@ -12,6 +12,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
 const (
 	exitCodeOK      = 0
 	exitCodeFailure = 1
@@ -84,6 +90,7 @@ func (app *cliApp) newRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "bt",
 		Short:         "Validate, inspect, run, and test behavior trees with sandboxed Lua leaves",
+		Version:       fmt.Sprintf("%s (commit %s, built %s)", version, commit, date),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

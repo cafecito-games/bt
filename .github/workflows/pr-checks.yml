@@ -170,3 +170,23 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: go-build-${{ runner.os }}-lint-${{ hashFiles('**/go.sum') }}-${{ github.sha }}
+
+  release-snapshot:
+    name: Release Snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --snapshot --clean
