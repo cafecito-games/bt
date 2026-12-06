@@ -4,6 +4,7 @@
 package bt_test
 
 import (
+	"reflect"
 	"testing"
 	"testing/fstest"
 
@@ -411,4 +412,29 @@ func TestIntentsReadSeesLiveEnvironment(t *testing.T) {
 		assert.Equal(t, []string{"already here"}, seen, "the read happened during the call")
 		assert.Equal(t, []string{"already here"}, staged, "and the staged change ran after it")
 	})
+}
+
+// TestDocumentFieldsCarryDescriptions keeps the tree-document types usable as
+// the source of a generated editor schema: a host that publishes one reads the
+// doc tag, so a field without one silently ships an undocumented schema entry.
+func TestDocumentFieldsCarryDescriptions(t *testing.T) {
+	t.Parallel()
+
+	for _, documented := range []any{
+		bt.TreeDocument{},
+		bt.NodeSpec{},
+		bt.MemoryKeyDeclaration{},
+		bt.EnumSpec{},
+		bt.EnumValue{},
+	} {
+		structType := reflect.TypeOf(documented)
+		t.Run(structType.Name(), func(t *testing.T) {
+			t.Parallel()
+			for field := range structType.Fields() {
+				assert.NotEmpty(t, field.Tag.Get("doc"),
+					"%s.%s has no doc tag, so a generated schema would not describe it",
+					structType.Name(), field.Name)
+			}
+		})
+	}
 }

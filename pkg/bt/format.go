@@ -14,28 +14,35 @@ const (
 )
 
 // TreeDocument is one serialized behavior tree document.
+//
+// Each field carries a doc tag as well as its own comment, so a host that
+// generates a JSON Schema for a tree editor (huma and others read `doc`)
+// publishes the same description the Go source states, rather than an
+// undocumented schema or one that drifts from it.
 type TreeDocument struct {
-	SchemaVersion int    `json:"schema_version"`
-	Name          string `json:"name"`
+	SchemaVersion int    `json:"schema_version" doc:"Tree-document contract version. Must equal TreeSchemaVersion; an older document is refused, never migrated."`
+	Name          string `json:"name" doc:"Tree name, unique across the compiled documents. This is the name BuildTree takes."`
 	// Comment carries authoring notes ignored by the compiler.
-	Comment string `json:"comment,omitempty"`
+	Comment string `json:"comment,omitempty" doc:"Authoring note. Ignored by the compiler."`
 	// SharedBlackboardKeys optionally declares per-tree host-owned typed memory
 	// keys accessible to Lua leaves in this tree.
-	SharedBlackboardKeys []MemoryKeyDeclaration `json:"shared_blackboard_keys,omitempty"`
+	SharedBlackboardKeys []MemoryKeyDeclaration `json:"shared_blackboard_keys,omitempty" doc:"Per-tree host-owned typed memory keys every Lua leaf in this tree may read and write."`
 	// Root is the root node of the tree. Required.
-	Root *NodeSpec `json:"root"`
+	Root *NodeSpec `json:"root" doc:"The tree's root node. Required."`
 }
 
 // NodeSpec is one node in a serialized tree document.
+//
+// Its fields carry doc tags for the same reason TreeDocument's do.
 type NodeSpec struct {
-	Type        string            `json:"type"`
-	Comment     string            `json:"comment,omitempty"`
-	Label       string            `json:"label,omitempty"`
-	IncludeWhen string            `json:"include_when,omitempty"`
-	Params      map[string]any    `json:"params,omitempty"`
-	Bind        map[string]string `json:"bind,omitempty"`
-	Children    []NodeSpec        `json:"children,omitempty"`
-	Child       *NodeSpec         `json:"child,omitempty"`
+	Type        string            `json:"type" doc:"Node type name, from the registry the document is compiled against."`
+	Comment     string            `json:"comment,omitempty" doc:"Authoring note. Ignored by the compiler."`
+	Label       string            `json:"label,omitempty" doc:"Optional stable name for this node, unique within the document. Tools resolve a branch name through it; the builder ignores it."`
+	IncludeWhen string            `json:"include_when,omitempty" doc:"Closed include-predicate name. A false predicate omits this node and its subtree. Absent means always included."`
+	Params      map[string]any    `json:"params,omitempty" doc:"Literal parameter values, keyed by the lower-camel Go field name."`
+	Bind        map[string]string `json:"bind,omitempty" doc:"Parameter key to closed binding name. A binding overrides the literal in params."`
+	Children    []NodeSpec        `json:"children,omitempty" nullable:"false" doc:"Ordered children of a composite node."`
+	Child       *NodeSpec         `json:"child,omitempty" doc:"The single child of a decorator node."`
 }
 
 // NodeShape describes how a registered behavior tree node carries its subtree.
@@ -70,14 +77,14 @@ const (
 
 // EnumValue documents one allowed string value in a host-registered enum catalog.
 type EnumValue struct {
-	Value string `json:"value"`
-	Label string `json:"label,omitempty"`
+	Value string `json:"value" doc:"The literal string a parameter may carry."`
+	Label string `json:"label,omitempty" doc:"Human-readable name for the value, for an editor's picker. Absent means the value speaks for itself."`
 }
 
 // EnumSpec declares one named enum vocabulary usable by Lua leaf parameters via
 // enum_ref.
 type EnumSpec struct {
-	Name        string      `json:"name"`
-	Description string      `json:"description,omitempty"`
-	Values      []EnumValue `json:"values"`
+	Name        string      `json:"name" doc:"Vocabulary name a parameter's enum_ref points at."`
+	Description string      `json:"description,omitempty" doc:"What the vocabulary means, for an editor and for an agent reading the schema."`
+	Values      []EnumValue `json:"values" nullable:"false" doc:"Every value the vocabulary allows. A parameter carrying anything else is refused at compile time."`
 }
