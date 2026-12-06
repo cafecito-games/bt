@@ -140,7 +140,7 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 	bridge.Action("boost", bt.LuaActionDoc{
 		Name: "boost",
 		Parameters: []bt.LuaFunctionParamDoc{
-			{Name: "stat", Type: "stat", Optional: false, Description: ""},
+			{Name: "stat", Type: "stat", Nullable: false, Description: "which statistic the buff modifies."},
 		},
 		Returns:     "bool",
 		Description: "Boost stages a buff on stat for the acting entity.",
@@ -180,7 +180,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 	bridge.Query("distance", bt.LuaFunctionDoc{
 		Name: "distance",
 		Parameters: []bt.LuaFunctionParamDoc{
-			{Name: "ref", Type: "string", Optional: false, Description: ""},
+			{Name: "ref", Type: "string", Nullable: false, Description: "an opaque entity reference taken from a visible record."},
 		},
 		Returns:     "int32",
 		Description: "Distance reports the gap between the acting entity and ref, and fails when ref names an entity that is not visible.",
@@ -196,10 +196,26 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			}
 			return luascript.Int(int64(result)), nil
 		})
+	bridge.Query("gap_to", bt.LuaFunctionDoc{
+		Name: "gap_to",
+		Parameters: []bt.LuaFunctionParamDoc{
+			{Name: "target", Type: "table", Nullable: true, Description: "a record taken from ctx.visible() or ctx.observe().", Fields: observedFields()},
+		},
+		Returns:     "int32",
+		Description: "GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around.",
+	}, luascript.Int(0),
+		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+			arg0, err := bt.HandleArg[Observed](call, 0, "bt.Observed")
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			result := resolve(session).GapTo(arg0)
+			return luascript.Int(int64(result)), nil
+		})
 	bridge.Query("is_boosted", bt.LuaFunctionDoc{
 		Name: "is_boosted",
 		Parameters: []bt.LuaFunctionParamDoc{
-			{Name: "stat", Type: "stat", Optional: false, Description: ""},
+			{Name: "stat", Type: "stat", Nullable: false, Description: ""},
 		},
 		Returns:     "bool",
 		Description: "IsBoosted reports whether the acting entity currently has a buff on stat.",

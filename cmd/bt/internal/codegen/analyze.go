@@ -467,7 +467,11 @@ func (a *analyzer) refuseDirectField(
 func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func) (*Member, error) {
 	signature, _ := method.Type().(*types.Signature)
 	docKey := typeName + "." + method.Name()
-	description := a.docs[docKey]
+	parameterNames := make([]string, 0, signature.Params().Len())
+	for parameter := range signature.Params().Variables() {
+		parameterNames = append(parameterNames, parameter.Name())
+	}
+	description, parameterDescriptions := splitParameterDocs(a.docs[docKey], parameterNames)
 	if a.requireDocs && description == "" {
 		return nil, fmt.Errorf(
 			"bt codegen: %s has no doc comment; the comment becomes its hover documentation "+
@@ -556,7 +560,7 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 		member.Params = append(member.Params, Param{
 			GoName:      name,
 			LuaName:     snakeCase(name),
-			Description: a.docs[docKey+"#"+parameter.Name()],
+			Description: parameterDescriptions[parameter.Name()],
 			Type:        resolved,
 		})
 	}
@@ -706,7 +710,7 @@ func (a *analyzer) registerRecord(named *types.Named, structType *types.Struct) 
 	}
 	a.recordSeen[name] = true
 
-	record := Record{GoName: name, Description: a.docs[name]}
+	record := Record{GoName: name, Description: flattenDoc(a.docs[name])}
 	for field := range structType.Fields() {
 		if !field.Exported() {
 			continue
@@ -715,7 +719,7 @@ func (a *analyzer) registerRecord(named *types.Named, structType *types.Struct) 
 		if err != nil {
 			return err
 		}
-		description := a.docs[name+"."+field.Name()]
+		description := flattenDoc(a.docs[name+"."+field.Name()])
 		if a.requireDocs && description == "" {
 			return fmt.Errorf(
 				"bt codegen: %s.%s has no doc comment; the comment becomes its hover documentation",
@@ -763,7 +767,7 @@ func (a *analyzer) registerEnum(named *types.Named) (string, error) {
 	a.surface.Enums = append(a.surface.Enums, Enum{
 		GoName:      name,
 		LuaName:     snakeCase(name),
-		Description: a.docs[name],
+		Description: flattenDoc(a.docs[name]),
 		Values:      values,
 	})
 	return snakeCase(name), nil
@@ -839,5 +843,13 @@ func commentText(group *ast.CommentGroup) string {
 		text = strings.TrimSuffix(text, "*/")
 		lines = append(lines, strings.TrimSpace(text))
 	}
-	return strings.TrimSpace(strings.Join(lines, " "))
+	// Lines are kept separate because a method's doc comment can carry
+	// per-parameter documentation, which is line-structured. Descriptions are
+	// flattened where they are used.
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// flattenDoc collapses a doc comment to the single line a description is.
+func flattenDoc(doc string) string {
+	return strings.Join(strings.Fields(doc), " ")
 }

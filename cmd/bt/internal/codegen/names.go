@@ -31,6 +31,39 @@ func parseNameDirective(doc string) (string, bool) {
 	return match[1], true
 }
 
+// parameterDocLine matches a per-parameter documentation line, the convention
+// for describing a parameter Go itself has no place to document:
+//
+//	// Boost stages a buff on stat for the acting entity.
+//	//
+//	// stat: which statistic to modify.
+var parameterDocLine = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*):\s+(\S.*)$`)
+
+// splitParameterDocs separates a method's description from the per-parameter
+// lines in its doc comment. A line naming a real parameter documents it; every
+// other line belongs to the description.
+func splitParameterDocs(doc string, parameterNames []string) (string, map[string]string) {
+	known := make(map[string]bool, len(parameterNames))
+	for _, name := range parameterNames {
+		if name != "" {
+			known[name] = true
+		}
+	}
+
+	descriptions := map[string]string{}
+	var descriptionLines []string
+	for line := range strings.SplitSeq(doc, "\n") {
+		trimmed := strings.TrimSpace(line)
+		match := parameterDocLine.FindStringSubmatch(trimmed)
+		if match != nil && known[match[1]] {
+			descriptions[match[1]] = strings.TrimSpace(match[2])
+			continue
+		}
+		descriptionLines = append(descriptionLines, trimmed)
+	}
+	return strings.Join(strings.Fields(strings.Join(descriptionLines, " ")), " "), descriptions
+}
+
 func stripDirectives(doc string) string {
 	return strings.TrimSpace(directiveLine.ReplaceAllString(doc, ""))
 }

@@ -3,6 +3,8 @@
 
 package bt
 
+import "fmt"
+
 // Intents stages deferred mutations of the host environment on behalf of a Lua
 // leaf. Mutating the environment directly from a host call would escape the
 // engine's commit semantics: the change would survive a leaf that goes on to
@@ -113,4 +115,22 @@ func SessionBlackboardWriter[B, E any](session *LuaSession[B, E]) BlackboardWrit
 		blackboard: session.Blackboard(),
 		markDirty:  session.MarkBlackboardDirty,
 	}
+}
+
+// HandleArg reads an opaque host handle argument and asserts its Go type. It
+// exists so generated code can accept a projected record back from Lua without
+// the generated file needing its own error formatting.
+func HandleArg[T any](call *HostCall, index int, typeName string) (*T, error) {
+	if call == nil {
+		return nil, fmt.Errorf("bt: argument %d: no host call", index+1)
+	}
+	value, err := call.ArgHandle(index, typeName)
+	if err != nil {
+		return nil, err
+	}
+	typed, isExpected := value.(*T)
+	if !isExpected {
+		return nil, fmt.Errorf("bt: argument %d is not a %s", index+1, typeName)
+	}
+	return typed, nil
 }

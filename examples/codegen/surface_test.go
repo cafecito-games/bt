@@ -446,3 +446,37 @@ func stateInt(t *testing.T, scope *bt.MemoryScope, key string) int64 {
 	require.True(t, ok, "state key %q", key)
 	return value.Int64Value
 }
+
+// TestGeneratedSurfaceAcceptsAProjectedRecord shows a leaf passing a record
+// straight back to the host rather than carrying its reference around.
+func TestGeneratedSurfaceAcceptsAProjectedRecord(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"gap.json": []byte(`{"schema_version":1,"name":"gap","root":{"type":"lua:gap"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type:       "lua:gap",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`return function(ctx)
+	local visible = ctx.visible()
+	if ctx.gap_to(visible[2]) == 9 then
+		return "success"
+	end
+	return "failure"
+end
+`),
+		}}},
+	)
+	require.NoError(t, err)
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	world := &codegen.World{Visible: []codegen.Observed{{Ref: "e1", Distance: 2}, {Ref: "e2", Distance: 9}}}
+	status := treeSet.MustBuild("gap", bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+		Number: 1, Blackboard: &bt.Blackboard[codegen.Squad]{}, Env: world, Lua: runtime,
+	})
+	assert.Equal(t, bt.Success, status, "the record round-tripped as a handle")
+}

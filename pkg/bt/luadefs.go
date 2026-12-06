@@ -234,24 +234,35 @@ func (renderer *luaDefinitionsRenderer) fieldType(path string, field LuaFieldDoc
 		return renderer.typeExpression(field.Type, suppressNil)
 	}
 	renderer.emitRecord(path, field.Fields)
+	name := renderer.className(path)
 	if field.Type == "list<table>" {
-		return renderer.className(path) + "[]"
+		name += "[]"
 	}
-	return renderer.className(path)
+	if field.Nullable && !suppressNil {
+		// A structured value that may be absent is a union, the same as a
+		// scalar that may be absent.
+		name += " | nil"
+	}
+	return name
 }
 
 func (renderer *luaDefinitionsRenderer) methodType(path string, method luaDefinitionsMethod) string {
 	parameters := make([]string, 0, len(method.parameters))
 	for _, parameter := range method.parameters {
+		// Optional means the argument may be omitted, which LuaLS writes as a
+		// trailing "?". Nullable means it must be passed but may be nil, which
+		// is a union. Collapsing the two would let a required argument be left
+		// out.
 		optional := ""
-		if parameter.Optional || parameter.Nullable {
+		if parameter.Optional {
 			optional = "?"
 		}
 		parameterType := renderer.fieldType(path+"."+parameter.Name, LuaFieldDoc{
-			Name:   parameter.Name,
-			Type:   parameter.Type,
-			Fields: parameter.Fields,
-		}, optional == "?")
+			Name:     parameter.Name,
+			Type:     parameter.Type,
+			Fields:   parameter.Fields,
+			Nullable: parameter.Nullable,
+		}, parameter.Optional)
 		parameters = append(parameters, parameter.Name+optional+": "+parameterType)
 	}
 

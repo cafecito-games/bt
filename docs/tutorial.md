@@ -236,6 +236,44 @@ than refusing to generate for it.
 `//bt:name other_name` overrides a name camel-to-snake cannot produce. It is
 the only directive, and most surfaces never need it.
 
+### Documenting a parameter
+
+Go has no place to document a parameter, so a trailing `name: text` line in the
+method's doc comment does it. The line stays readable in `go doc` and is lifted
+out of the description:
+
+```go
+// Boost stages a buff on stat for the acting entity.
+//
+// stat: which statistic the buff modifies.
+func (a *Actions) Boost(stage bt.Intents[*World], stat Stat) bool
+```
+
+This reaches `bt describe --json`, which is what agents and other tooling read.
+It does not reach the editor: LuaLS has nowhere to hang a parameter
+description on a `fun(...)` field type.
+
+### Passing a record back
+
+A parameter typed `*Record` accepts a record the leaf already holds, so a leaf
+can pass an entity straight back instead of carrying its reference around:
+
+```go
+// GapTo reports the distance to a record a leaf already holds.
+//
+// target: a record taken from ctx.visible() or ctx.observe().
+func (q *Queries) GapTo(target *Observed) int32
+```
+
+```lua
+local visible = ctx.visible()
+local gap = ctx.gap_to(visible[1])
+```
+
+Take it as `*Record`, not `Record`: Lua passes back the handle the record was
+projected as, and the generator refuses the by-value form rather than copying
+silently.
+
 ## Step 2 — Generate the bridge
 
 ```sh
@@ -514,10 +552,10 @@ surface that disagrees with its own documentation.
 
 `bt codegen` is new. Today it does not support:
 
-- **parameter descriptions** — Go has no per-parameter doc comment, so
-  parameters are typed but undocumented
-- **host handles** — a host object cannot yet be accepted as a parameter, only
-  returned as a projected record
+- **arbitrary host handles** — only a projected record round-trips; an opaque
+  host object with its own methods still needs hand-written registration
+- **optional parameters** — a parameter may be nullable, but every parameter
+  must still be passed
 
 Hand-written registration covers all of these in the meantime, and mixes freely
 with generated groups.

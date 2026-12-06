@@ -307,8 +307,14 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 		if luaParams := luaVisibleParams(member); len(luaParams) > 0 {
 			fmt.Fprintf(buffer, "\t\tParameters: []bt.LuaFunctionParamDoc{\n")
 			for _, parameter := range luaParams {
-				fmt.Fprintf(buffer, "\t\t\t{Name: %q, Type: %q, Optional: %t, Description: %q},\n",
+				// Nullable is not Optional: a pointer parameter accepts nil
+				// but must still be passed.
+				fmt.Fprintf(buffer, "\t\t\t{Name: %q, Type: %q, Nullable: %t, Description: %q",
 					parameter.LuaName, parameter.Type.API, parameter.Type.Nullable, parameter.Description)
+				if parameter.Type.Record != "" {
+					fmt.Fprintf(buffer, ", Fields: %sFields()", lowerFirst(parameter.Type.Record))
+				}
+				fmt.Fprintf(buffer, "},\n")
 			}
 			fmt.Fprintf(buffer, "\t\t},\n")
 		}
@@ -326,6 +332,23 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 				arguments = append(arguments, supplied)
 				continue
 			}
+			local := "arg" + strconv.Itoa(luaIndex)
+			if parameter.Type.Record != "" {
+				// A projected record comes back as the handle it was sent as.
+				if !parameter.Type.Nullable {
+					return fmt.Errorf(
+						"%s.%s: parameter %s takes record %s by value; accept *%s, since Lua passes back "+
+							"the handle the record was projected as",
+						group.GoName, member.GoName, parameter.GoName,
+						parameter.Type.Record, parameter.Type.Record)
+				}
+				fmt.Fprintf(buffer, "\t\t\t%s, err := bt.HandleArg[%s](call, %d, %q)\n", local,
+					parameter.Type.Record, luaIndex, "bt."+parameter.Type.Record)
+				fmt.Fprintf(buffer, "\t\t\tif err != nil {\n\t\t\t\treturn luascript.Nil(), err\n\t\t\t}\n")
+				arguments = append(arguments, local)
+				luaIndex++
+				continue
+			}
 			decoder, known := decoders[parameter.Type.API]
 			if !known {
 				if !parameter.Type.Enum {
@@ -335,7 +358,6 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 				// A named string enum arrives as a Lua string.
 				decoder = "ArgString"
 			}
-			local := "arg" + strconv.Itoa(luaIndex)
 			fmt.Fprintf(buffer, "\t\t\t%s, err := call.%s(%d)\n\t\t\tif err != nil {\n\t\t\t\treturn luascript.Nil(), err\n\t\t\t}\n",
 				local, decoder, luaIndex)
 			arguments = append(arguments, castArgument(parameter.Type, local))

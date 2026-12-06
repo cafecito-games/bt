@@ -120,6 +120,17 @@ func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
 // first. The list is empty when nothing is visible.
 func (q *Queries) Visible() []Observed { return q.world.Visible }
 
+// GapTo reports the distance to a record a leaf already holds, so a leaf can
+// pass an entity straight back instead of carrying its reference around.
+//
+// target: a record taken from ctx.visible() or ctx.observe().
+func (q *Queries) GapTo(target *Observed) int32 {
+	if target == nil {
+		return -1
+	}
+	return target.Distance
+}
+
 // SquadSize reports how many allies share the acting entity's squad.
 func (q *Queries) SquadSize() int { return q.world.SquadSize }
 
@@ -140,6 +151,8 @@ func (q *Queries) LastOrderTick() *int64 { return q.world.LastOrderTick }
 
 // Distance reports the gap between the acting entity and ref, and fails when
 // ref names an entity that is not visible.
+//
+// ref: an opaque entity reference taken from a visible record.
 func (q *Queries) Distance(ref string) (int32, error) {
 	for index := range q.world.Visible {
 		if q.world.Visible[index].Ref == ref {
@@ -165,6 +178,8 @@ func (a *Actions) Flee(stage bt.Intents[*World]) bool {
 }
 
 // Boost stages a buff on stat for the acting entity.
+//
+// stat: which statistic the buff modifies.
 func (a *Actions) Boost(stage bt.Intents[*World], stat Stat) bool {
 	stage.Do(func(world *World) {
 		if world.Boosted == nil {

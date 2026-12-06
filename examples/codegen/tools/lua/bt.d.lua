@@ -20,6 +20,12 @@
 ---@field set fun(key: string, value: boolean | integer | number | string | nil): boolean Stages a validated write into this node instance's private script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.
 ---@field clear fun(key: string): boolean Stages clearing key in this node instance's private script memory; returns false on an undeclared key.
 
+---@class BT.GapToTarget
+---@field ref string Opaque reference accepted by other host calls.
+---@field hp integer Current health points.
+---@field distance integer Manhattan distance from the acting entity.
+---@field has_line_of_sight boolean Whether a clear line of sight holds.
+
 ---@class BT.ObserveResult
 ---@field ref string Opaque reference accepted by other host calls.
 ---@field hp integer Current health points.
@@ -38,6 +44,7 @@
 ---@field blackboard BT.Blackboard Host blackboard fields plus tree-shared host-owned typed script memory (custom).
 ---@field state BT.State Host-owned typed memory private to this node instance, declared by the leaf's state_keys.
 ---@field distance fun(ref: string): integer Distance reports the gap between the acting entity and ref, and fails when ref names an entity that is not visible.
+---@field gap_to fun(target: BT.GapToTarget | nil): integer GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around.
 ---@field is_boosted fun(stat: BT.Stat): boolean IsBoosted reports whether the acting entity currently has a buff on stat.
 ---@field is_cancelled fun(): boolean IsCancelled reports whether the host has asked the current tick to stop early, so a long survey can abandon its remaining work.
 ---@field last_order_tick fun(): integer | nil LastOrderTick reports the tick an order was last issued on, or nil when the acting entity has never been given one.
