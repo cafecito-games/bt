@@ -7,6 +7,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -262,4 +263,101 @@ type GuardTestBlackboard struct {
 	HomeX    int32  `bt:"home_x,readonly"`
 	Waypoint int32  `bt:"waypoint"`
 	Note     string `bt:"note,maxbytes=32"`
+}
+
+// TestRenderLuaDefinitionsRejectsRecordShadowingEnum covers a record whose
+// class name is already an enum's alias. Emitting both would leave the editor
+// with two declarations of one name, so the surface is refused instead.
+func TestRenderLuaDefinitionsRejectsRecordShadowingEnum(t *testing.T) {
+	t.Parallel()
+
+	_, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{
+		ParameterEnums: []bt.EnumSpec{{
+			Name:   "stat",
+			Values: []bt.EnumValue{{Value: "attack"}},
+		}},
+		ContextFields: []bt.LuaFieldDoc{{
+			Name:   "stat",
+			Type:   "table",
+			Fields: []bt.LuaFieldDoc{{Name: "attack", Type: "int32"}},
+		}},
+	}, bt.LuaDefinitionsOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "BT.Stat")
+	assert.Contains(t, err.Error(), "collides with the alias")
+}
+
+// TestRenderLuaDefinitionsRejectsSecondPathExtendingAClass covers two paths
+// declaring the same class where the second also carries methods. The class is
+// rendered once, so those methods would be dropped without a word.
+func TestRenderLuaDefinitionsRejectsSecondPathExtendingAClass(t *testing.T) {
+	t.Parallel()
+
+	_, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{
+		ContextFields: []bt.LuaFieldDoc{
+			{
+				Name:   "first",
+				Type:   "table",
+				Class:  "Shared",
+				Fields: []bt.LuaFieldDoc{{Name: "ref", Type: "string"}},
+			},
+			{
+				Name:   "second",
+				Type:   "table",
+				Class:  "Shared",
+				Fields: []bt.LuaFieldDoc{{Name: "ref", Type: "string"}},
+			},
+		},
+		Queries: []bt.LuaFunctionDoc{{Name: "second.refresh", Returns: "bool"}},
+	}, bt.LuaDefinitionsOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "BT.Shared")
+	assert.Contains(t, err.Error(), "already rendered from")
+}
+
+// TestRenderLuaDefinitionsSharesAClassBetweenPaths is the same shape without
+// the second set of methods: one Go type reached from several paths is one Lua
+// class, which is what lets a leaf pass a record from one call into another.
+func TestRenderLuaDefinitionsSharesAClassBetweenPaths(t *testing.T) {
+	t.Parallel()
+
+	rendered, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{
+		ContextFields: []bt.LuaFieldDoc{
+			{
+				Name:   "nearest",
+				Type:   "table",
+				Class:  "Candidate",
+				Fields: []bt.LuaFieldDoc{{Name: "ref", Type: "string"}},
+			},
+			{
+				Name:   "candidates",
+				Type:   "list<table>",
+				Class:  "Candidate",
+				Fields: []bt.LuaFieldDoc{{Name: "ref", Type: "string"}},
+			},
+		},
+	}, bt.LuaDefinitionsOptions{})
+	require.NoError(t, err)
+	definitions := string(rendered)
+	assert.Equal(t, 1, strings.Count(definitions, "---@class BT.Candidate\n"),
+		"a shared class is declared exactly once")
+	assert.Contains(t, definitions, "---@field nearest BT.Candidate")
+	assert.Contains(t, definitions, "---@field candidates BT.Candidate[]")
+}
+
+// TestRenderLuaDefinitionsRejectsInvalidClass covers a declared class name that
+// is not a plain identifier, which could otherwise inject Lua into a class line.
+func TestRenderLuaDefinitionsRejectsInvalidClass(t *testing.T) {
+	t.Parallel()
+
+	_, err := bt.RenderLuaDefinitions(bt.LuaLeafAPISpec{
+		ContextFields: []bt.LuaFieldDoc{{
+			Name:   "broken",
+			Type:   "table",
+			Class:  "Not An Identifier",
+			Fields: []bt.LuaFieldDoc{{Name: "ref", Type: "string"}},
+		}},
+	}, bt.LuaDefinitionsOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Not An Identifier")
 }
