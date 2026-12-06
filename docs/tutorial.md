@@ -96,7 +96,7 @@ func (a *Actions) Flee(stage bt.Intents[*World]) bool {
 ```
 
 ```lua
----@field flee fun(): boolean Flee stages a retreat toward the spawn anchor.
+---@field flee fun(): boolean # Flee stages a retreat toward the spawn anchor.
 ```
 
 Two rules follow, both enforced:
@@ -381,7 +381,7 @@ func (a *Actions) Retreat(stage bt.Intents[*World], steps bt.Optional[int32]) bo
 ```
 
 ```lua
----@field retreat fun(steps?: integer): boolean
+---@field retreat fun(steps?: integer): boolean # Retreat stages a withdrawal toward the spawn anchor.
 ```
 
 `Or` supplies the default, and `Get` returns the value with whether the leaf
@@ -502,7 +502,7 @@ go generate ./examples/codegen
 Your Go doc comment has arrived where a designer will read it:
 
 ```lua
----@field observe fun(): BT.ObserveResult | nil Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
+---@field observe fun(): BT.Observed | nil # Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
 ```
 
 Pass `Namespace` to prefix the classes with something of your own — `WorldBT`
