@@ -52,7 +52,7 @@ func RegisterSurfaceEnums[B, E, P any](registry *bt.Registry[B, E, P]) error {
 
 // RegisterActions wires every Actions member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
-func RegisterActions[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Actions) {
+func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.LuaSession[B, *World]) *Actions) {
 	bridge.Action("boost", bt.LuaActionDoc{
 		Name: "boost",
 		Parameters: []bt.LuaFunctionParamDoc{
@@ -61,12 +61,12 @@ func RegisterActions[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Returns:     "bool",
 		Description: "Boost stages a buff on stat for the acting entity.",
 	}, luascript.Bool(false),
-		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
 			arg0, err := call.ArgString(0)
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			result := resolve(session).Boost(Stat(arg0))
+			result := resolve(session).Boost(bt.SessionIntents(session), Stat(arg0))
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("flee", bt.LuaActionDoc{
@@ -74,8 +74,8 @@ func RegisterActions[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Returns:     "bool",
 		Description: "Flee stages a retreat toward the spawn anchor.",
 	}, luascript.Bool(false),
-		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).Flee()
+		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
+			result := resolve(session).Flee(bt.SessionIntents(session))
 			return luascript.Bool(result), nil
 		})
 }

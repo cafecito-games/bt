@@ -24,6 +24,10 @@ type Group struct {
 	Kind   Kind
 	// Members are the exported methods declared on the group, in source order.
 	Members []Member
+	// EnvGoName is the host environment type a bt.Intents parameter pins the
+	// group to, written as Go source. Empty when the group stages nothing, in
+	// which case registration stays generic over the environment.
+	EnvGoName string
 }
 
 // Member is one exported method projected onto the Lua surface.
@@ -33,6 +37,9 @@ type Member struct {
 	Description string
 	Params      []Param
 	Return      Value
+	// Stages is set when the method takes a bt.Intents parameter. The parameter
+	// is supplied by generated code and never appears in the Lua signature.
+	Stages bool
 }
 
 // Param is one method parameter.
@@ -93,4 +100,8 @@ type Surface struct {
 	Groups      []Group
 	Records     []Record
 	Enums       []Enum
+	// Imports are extra package paths the generated file needs, beyond bt and
+	// luascript, sorted and deduplicated. A host environment type declared
+	// outside the analyzed package lands here.
+	Imports []string
 }

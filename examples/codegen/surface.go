@@ -64,23 +64,28 @@ func (q *Queries) Observe() *Observed { return q.world.Target }
 func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
 
 // Actions stage mutations that commit when the leaf returns running or success.
+// It deliberately holds no *World: an action reaches the world only through its
+// bt.Intents parameter, so a leaf that fails or faults leaves nothing behind.
 type Actions struct {
 	bt.ActionGroup
-	world *World
 }
 
 // Flee stages a retreat toward the spawn anchor.
-func (a *Actions) Flee() bool {
-	a.world.Actions = append(a.world.Actions, "flee")
+func (a *Actions) Flee(stage bt.Intents[*World]) bool {
+	stage.Do(func(world *World) {
+		world.Actions = append(world.Actions, "flee")
+	})
 	return true
 }
 
 // Boost stages a buff on stat for the acting entity.
-func (a *Actions) Boost(stat Stat) bool {
-	if a.world.Boosted == nil {
-		a.world.Boosted = map[Stat]bool{}
-	}
-	a.world.Boosted[stat] = true
+func (a *Actions) Boost(stage bt.Intents[*World], stat Stat) bool {
+	stage.Do(func(world *World) {
+		if world.Boosted == nil {
+			world.Boosted = map[Stat]bool{}
+		}
+		world.Boosted[stat] = true
+	})
 	return true
 }
 
@@ -95,6 +100,6 @@ func NewQueries(session *bt.LuaSession[bt.Empty, *World]) *Queries {
 }
 
 // NewActions resolves the action group for one leaf invocation.
-func NewActions(session *bt.LuaSession[bt.Empty, *World]) *Actions {
-	return &Actions{world: session.Env()}
+func NewActions(_ *bt.LuaSession[bt.Empty, *World]) *Actions {
+	return &Actions{}
 }

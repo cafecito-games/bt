@@ -67,6 +67,47 @@ func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
 Field groups take no parameters — a field is read without a call. Put anything
 with arguments in a query or action group.
 
+### Actions stage; they do not mutate
+
+An action must not touch the host environment directly. bt discards staged
+intents when a leaf returns failure and rolls them back when it faults, so a
+direct mutation would survive both and break the guarantee the engine is built
+on.
+
+So an action takes a `bt.Intents[E]` handle as its first parameter, and the
+generator supplies it. Designers never see it:
+
+```go
+// Actions deliberately holds no *World: an action reaches the world only
+// through its staging handle.
+type Actions struct {
+    bt.ActionGroup
+}
+
+// Flee stages a retreat toward the spawn anchor.
+func (a *Actions) Flee(stage bt.Intents[*World]) bool {
+    stage.Do(func(world *World) {
+        world.Actions = append(world.Actions, "flee")
+    })
+    return true
+}
+```
+
+```lua
+---@field flee fun(): boolean Flee stages a retreat toward the spawn anchor.
+```
+
+Two rules follow, both enforced:
+
+- An action method that takes no `bt.Intents` is refused. One that mutates
+  nothing is a query, so put it on a `QueryGroup`.
+- An action group that holds the environment in a field is refused, because it
+  leaves a route around the handle.
+
+Because the handle names the environment, registration for that group is
+generic only over the blackboard: `RegisterActions[B any](bridge
+*bt.LuaBridge[B, *World], ...)`.
+
 Structs you return become records with their own editor class, and their field
 comments become field documentation:
 
@@ -378,6 +419,9 @@ surface that disagrees with its own documentation.
 | Two methods colliding after snake_case | `SelfHP` and `Self_HP` both want `self_hp` |
 | An undocumented exported member | The documentation is the deliverable; pass `--require-docs=false` to allow it |
 | A method returning zero or several values | A Lua surface member returns exactly one |
+| An action that takes no `bt.Intents` | It could only mutate directly, surviving a failure return and a fault |
+| An action group holding the environment | Same reason: it leaves a route around staging |
+| One action group staging against two environments | A group serves one host environment |
 
 ## Current limits
 

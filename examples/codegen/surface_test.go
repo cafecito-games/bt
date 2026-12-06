@@ -8,6 +8,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -131,4 +132,59 @@ func TestCommittedDefinitionsAreCurrent(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, string(committed), string(rendered),
 		"tools/lua/bt.d.lua is stale; regenerate it with `go generate ./examples/codegen`")
+}
+
+// TestStagedActionsHonorCommitSemantics is the reason an action receives
+// bt.Intents rather than the world itself. A leaf that fails must leave no
+// trace, and a leaf that faults must roll back everything it staged.
+func TestStagedActionsHonorCommitSemantics(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	leaves := []bt.LuaLeafDescriptor{
+		{
+			Type:       "lua:act-then-fail",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tctx.flee()\n\treturn \"failure\"\nend\n"),
+		},
+		{
+			Type:       "lua:act-then-fault",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tctx.flee()\n\terror(\"boom\")\nend\n"),
+		},
+		{
+			Type:       "lua:act-then-succeed",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tctx.flee()\n\treturn \"success\"\nend\n"),
+		},
+	}
+	documents := map[string][]byte{}
+	for _, leaf := range leaves {
+		name := strings.TrimPrefix(leaf.Type, "lua:")
+		documents[name+".json"] = []byte(`{"schema_version":1,"name":"` + name +
+			`","root":{"type":"` + leaf.Type + `"}}`)
+	}
+
+	treeSet, err := registry.CompileTreeSet(documents, bt.CompileOptions{LuaLeaves: leaves})
+	require.NoError(t, err)
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	for _, testCase := range []struct {
+		tree     string
+		expected []string
+		reason   string
+	}{
+		{"act-then-fail", nil, "a failing leaf discards its staged intents"},
+		{"act-then-fault", nil, "a faulting leaf rolls back everything it staged"},
+		{"act-then-succeed", []string{"flee"}, "a succeeding leaf commits its staged intents"},
+	} {
+		world := &codegen.World{SelfHP: 100}
+		treeSet.MustBuild(testCase.tree, bt.Empty{}).Tick(&bt.Tick[bt.Empty, *codegen.World]{
+			Number: 1, Blackboard: &bt.Blackboard[bt.Empty]{}, Env: world, Lua: runtime,
+		})
+		assert.Equal(t, testCase.expected, world.Actions, testCase.reason)
+	}
 }

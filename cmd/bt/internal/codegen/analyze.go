@@ -16,6 +16,11 @@ import (
 
 const markerPackagePath = "github.com/cafecito-games/bt/pkg/bt"
 
+// intentsTypeName is the staging handle a generated action method receives.
+// Mutating the host environment directly would escape the engine's commit
+// semantics, so an action stages through this instead.
+const intentsTypeName = "Intents"
+
 var markerKinds = map[string]Kind{
 	"FieldGroup":  KindField,
 	"QueryGroup":  KindQuery,
@@ -63,10 +68,17 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 		docs:        collectDocComments(pkg),
 		recordSeen:  map[string]bool{},
 		enumSeen:    map[string]bool{},
+
+		methodEnvTypes: map[string]types.Type{},
+		imports:        map[string]struct{}{},
 	}
 	if err := analyzer.run(); err != nil {
 		return nil, err
 	}
+	for path := range analyzer.imports {
+		analyzer.surface.Imports = append(analyzer.surface.Imports, path)
+	}
+	sort.Strings(analyzer.surface.Imports)
 	return analyzer.surface, nil
 }
 
@@ -98,6 +110,11 @@ type analyzer struct {
 	docs        map[string]string
 	recordSeen  map[string]bool
 	enumSeen    map[string]bool
+	// methodEnvTypes records the environment each staging method pins, keyed by
+	// "<Group>.<Method>", so a group can reject methods that disagree.
+	methodEnvTypes map[string]types.Type
+	// imports collects package paths the generated file needs.
+	imports map[string]struct{}
 }
 
 func (a *analyzer) run() error {
@@ -196,6 +213,37 @@ func (a *analyzer) embeddingError(typeName, embedded string) error {
 	)
 }
 
+// intentsEnvType reports the host environment type argument of a bt.Intents
+// parameter, or false when parameter is something else.
+func (a *analyzer) intentsEnvType(parameter types.Type) (types.Type, bool) {
+	named, isNamed := parameter.(*types.Named)
+	if !isNamed {
+		return nil, false
+	}
+	object := named.Obj()
+	if object.Pkg() == nil || object.Pkg().Path() != markerPackagePath || object.Name() != intentsTypeName {
+		return nil, false
+	}
+	arguments := named.TypeArgs()
+	if arguments == nil || arguments.Len() != 1 {
+		return nil, false
+	}
+	return arguments.At(0), true
+}
+
+// goTypeSource renders a type as Go source for the generated file, recording
+// any package it needs to import. The generated file lives in the analyzed
+// package, so types declared there need no qualifier.
+func (a *analyzer) goTypeSource(target types.Type) string {
+	return types.TypeString(target, func(pkg *types.Package) string {
+		if pkg == a.pkg.Types {
+			return ""
+		}
+		a.imports[pkg.Path()] = struct{}{}
+		return pkg.Name()
+	})
+}
+
 func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 	object := a.pkg.Types.Scope().Lookup(typeName)
 	named, _ := object.Type().(*types.Named)
@@ -221,10 +269,21 @@ func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
 
 	luaNames := map[string]string{}
+	var envType types.Type
 	for _, item := range entries {
 		member, err := a.analyzeMethod(typeName, kind, item.method)
 		if err != nil {
 			return nil, err
+		}
+		if member.Stages {
+			staged := a.methodEnvTypes[typeName+"."+member.GoName]
+			if envType != nil && !types.Identical(envType, staged) {
+				return nil, fmt.Errorf(
+					"bt codegen: %s stages against both %s and %s; one group serves one host environment",
+					typeName, a.goTypeSource(envType), a.goTypeSource(staged),
+				)
+			}
+			envType = staged
 		}
 		if existing, clash := luaNames[member.LuaName]; clash {
 			return nil, fmt.Errorf(
@@ -235,7 +294,36 @@ func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 		luaNames[member.LuaName] = member.GoName
 		group.Members = append(group.Members, *member)
 	}
+	if envType != nil {
+		group.EnvGoName = a.goTypeSource(envType)
+		if err := a.refuseEnvField(typeName, named, envType); err != nil {
+			return nil, err
+		}
+	}
 	return group, nil
+}
+
+// refuseEnvField rejects an action group that holds the host environment
+// directly. A method could then mutate it without staging, and that mutation
+// would survive both a Failure return and a fault, silently breaking the
+// rollback the engine guarantees.
+func (a *analyzer) refuseEnvField(typeName string, named *types.Named, envType types.Type) error {
+	structType, isStruct := named.Underlying().(*types.Struct)
+	if !isStruct {
+		return nil
+	}
+	for field := range structType.Fields() {
+		if !types.Identical(field.Type(), envType) {
+			continue
+		}
+		return fmt.Errorf(
+			"bt codegen: action group %s holds the host environment in field %q; a method could then "+
+				"mutate it without staging, and that change would survive both a failure return and a "+
+				"fault. Drop the field and mutate through the bt.Intents parameter instead",
+			typeName, field.Name(),
+		)
+	}
+	return nil
 }
 
 func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func) (*Member, error) {
@@ -273,6 +361,25 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 		if signature.Variadic() && index == signature.Params().Len()-1 {
 			return nil, fmt.Errorf("bt codegen: %s is variadic, which the Lua bridge cannot express", docKey)
 		}
+		if envType, isIntents := a.intentsEnvType(parameter.Type()); isIntents {
+			if kind != KindAction {
+				return nil, fmt.Errorf(
+					"bt codegen: %s group method %s takes bt.Intents, but only an action group may stage "+
+						"host mutations; move it to an ActionGroup",
+					kind, docKey,
+				)
+			}
+			if index != 0 {
+				return nil, fmt.Errorf(
+					"bt codegen: %s takes bt.Intents as parameter %d; it must come first, so the Lua "+
+						"signature is the parameters that follow",
+					docKey, index+1,
+				)
+			}
+			member.Stages = true
+			a.methodEnvTypes[typeName+"."+method.Name()] = envType
+			continue
+		}
 		resolved, err := a.resolveType(parameter.Type(), docKey+" parameter "+parameter.Name())
 		if err != nil {
 			return nil, err
@@ -287,6 +394,15 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 			Description: a.docs[docKey+"#"+parameter.Name()],
 			Type:        resolved,
 		})
+	}
+
+	if kind == KindAction && !member.Stages {
+		return nil, fmt.Errorf(
+			"bt codegen: action %s does not take a bt.Intents parameter, so it cannot stage a host "+
+				"mutation. An action that mutates directly survives a failure return and a fault, "+
+				"breaking rollback; an action that mutates nothing belongs on a QueryGroup",
+			docKey,
+		)
 	}
 
 	if signature.Results().Len() != 1 {

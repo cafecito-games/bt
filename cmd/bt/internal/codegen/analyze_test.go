@@ -50,3 +50,20 @@ func TestAnalyzeSkipsUnexportedMethods(t *testing.T) {
 	assert.Equal(t, "distance", surface.Groups[0].Members[0].LuaName)
 	assert.Equal(t, KindQuery, surface.Groups[0].Kind)
 }
+
+func TestAnalyzeRejectsActionThatDoesNotStage(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/unstagedaction", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot stage a host mutation")
+	assert.Contains(t, err.Error(), "breaking rollback")
+}
+
+func TestAnalyzeRejectsActionGroupHoldingTheEnvironment(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/envfield", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "holds the host environment")
+}
