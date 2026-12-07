@@ -229,6 +229,8 @@ type Actions struct {
 }
 
 // Flee stages a retreat toward the spawn anchor.
+//
+//bt:channel movement
 func (a *Actions) Flee(stage bt.Intents[*World]) bool {
 	stage.Do(func(world *World) {
 		world.Actions = append(world.Actions, "flee")
@@ -239,6 +241,8 @@ func (a *Actions) Flee(stage bt.Intents[*World]) bool {
 // Retreat stages a withdrawal toward the spawn anchor.
 //
 // steps: how many tiles to fall back; omit to fall back one tile.
+//
+//bt:channel movement
 func (a *Actions) Retreat(stage bt.Intents[*World], steps bt.Optional[int32]) bool {
 	tiles := steps.Or(1)
 	if tiles <= 0 {

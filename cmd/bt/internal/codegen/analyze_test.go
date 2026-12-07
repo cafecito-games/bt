@@ -4,6 +4,7 @@
 package codegen
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -213,4 +214,95 @@ func TestAnalyzeRejectsAClassOverrideOnSomethingThatIsNotARecord(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Queries declares //bt:class Lookups")
 	assert.Contains(t, err.Error(), "does not project it as a record")
+}
+
+func TestAnalyzeReadsAnActionChannel(t *testing.T) {
+	t.Parallel()
+
+	surface, err := Analyze("testdata/channels", "", true)
+	require.NoError(t, err)
+	require.Len(t, surface.Groups, 1)
+
+	channels := map[string]string{}
+	for _, member := range surface.Groups[0].Members {
+		channels[member.LuaName] = member.Channel
+	}
+	assert.Equal(t, map[string]string{
+		"wander":   "movement",
+		"chase":    "movement",
+		"retreat":  "movement",
+		"cast":     "cast",
+		"shout":    "",
+		"set_home": "return_home",
+	}, channels, "an action declares its own channel; omitting the directive declares none")
+
+	for _, member := range surface.Groups[0].Members {
+		assert.NotContains(t, member.Description, "bt:channel",
+			"%s leaks the directive into its hover documentation", member.GoName)
+	}
+}
+
+func TestEmitPublishesAnActionChannel(t *testing.T) {
+	t.Parallel()
+
+	surface, err := Analyze("testdata/channels", "", true)
+	require.NoError(t, err)
+	generated, err := Emit(surface)
+	require.NoError(t, err)
+	source := string(generated)
+
+	assert.Regexp(t, `Name: +"chase",\n\s+Channel: +"movement",`, source)
+	assert.Regexp(t, `Name: +"cast",\n\s+Channel: +"cast",`, source)
+	// The channel is independent of a //bt:name override.
+	assert.Regexp(t, `Name: +"set_home",\n\s+Channel: +"return_home",`, source)
+
+	// An action without the directive carries no channel key at all, so a
+	// surface that declares none regenerates unchanged.
+	assert.Regexp(t, `Name: +"shout",\n\s+Returns: +"bool",`, source)
+	assert.Equal(t, 5, strings.Count(source, "Channel:"),
+		"a channel is emitted for each of the five actions that declares one, and for no other")
+}
+
+func TestAnalyzeRejectsAChannelOnAMemberThatDoesNotStage(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/channelonquery", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Queries.Reachable declares //bt:channel movement")
+	assert.Contains(t, err.Error(), "only an action stages onto a channel")
+}
+
+func TestAnalyzeRejectsAMalformedChannel(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/badchannel", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `Actions.Chase declares //bt:channel "Movement"`)
+	assert.Contains(t, err.Error(), "[a-z][a-z0-9_]*")
+}
+
+func TestAnalyzeRejectsAHostActionOnTheEngineOwnedEventsChannel(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/eventschannel", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Actions.Announce declares //bt:channel events")
+	assert.Contains(t, err.Error(), "the engine owns for ctx.emit")
+}
+
+func TestAnalyzeRejectsAChannelOnAType(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/channeltype", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Step declares //bt:channel movement")
+	assert.Contains(t, err.Error(), "a type does not stage")
+}
+
+func TestAnalyzeRejectsAChannelOnAnActionThatCannotStage(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/channelunstaged", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not take a bt.Intents parameter")
 }

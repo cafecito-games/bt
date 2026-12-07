@@ -50,6 +50,10 @@ type Member struct {
 	// Stages is set when the method takes a bt.Intents parameter, which an
 	// action must and nothing else may.
 	Stages bool
+	// Channel is the named side-effect channel this action stages onto, which a
+	// //bt:channel directive declares. Empty when the action declares none.
+	// Only an action may carry one, since a channel says the call stages.
+	Channel string
 	// Mutates is set when the method takes a bt.BlackboardWriter parameter,
 	// which registers a blackboard method as mutating.
 	Mutates bool

@@ -616,6 +616,7 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 		})
 	bridge.Action("flee", bt.LuaActionDoc{
 		Name:        "flee",
+		Channel:     "movement",
 		Returns:     "bool",
 		Description: "Flee stages a retreat toward the spawn anchor.",
 	}, luascript.Bool(false),
@@ -624,7 +625,8 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("retreat", bt.LuaActionDoc{
-		Name: "retreat",
+		Name:    "retreat",
+		Channel: "movement",
 		Parameters: []bt.LuaFunctionParamDoc{
 			{Name: "steps", Type: "int32", Nullable: false, Description: "how many tiles to fall back; omit to fall back one tile.", Optional: true},
 		},
