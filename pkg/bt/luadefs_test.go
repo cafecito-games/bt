@@ -426,3 +426,107 @@ func TestRegistryLuaDefinitionsBlackboardReadWithNullaryMethods(t *testing.T) {
 		assert.Contains(t, definitions, "shortcut for ctx.blackboard.custom")
 	})
 }
+
+// namedRefCodec is a registered memory type that names the Lua type its values
+// present as, which is how a host keeps the memory accessors precise.
+type namedRefCodec struct{ entityRefCodec }
+
+func (namedRefCodec) LuaType() string { return "string" }
+
+// TestLuaDefinitionsRegisteredMemoryTypeResolves covers the Lua types the
+// memory accessors render for a host-registered memory value type.
+//
+// A codec's Type() is a wire name in the same namespace as the built-in memory
+// types, so emitting it verbatim produces a type the editor cannot resolve and
+// a definitions file that does not type-check. Either the codec names a Lua
+// type and the union stays precise, or the union renders as any.
+func TestLuaDefinitionsRegisteredMemoryTypeResolves(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		codec    bt.MemoryTypeCodec[ecsBlackboard, *ecsEnv]
+		wantType string
+	}{
+		{
+			name:     "a codec naming no Lua type renders the union as any",
+			codec:    entityRefCodec{},
+			wantType: "any",
+		},
+		{
+			name:     "a codec naming one keeps the union precise",
+			codec:    namedRefCodec{},
+			wantType: "boolean | integer | number | string | nil",
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			bridge, err := bt.NewLuaBridge[ecsBlackboard, *ecsEnv]()
+			require.NoError(t, err)
+			require.NoError(t, bridge.RegisterMemoryType(testCase.codec))
+			registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+
+			rendered, err := registry.LuaDefinitions(bt.LuaDefinitionsOptions{Namespace: "BT"})
+			require.NoError(t, err)
+			definitions := string(rendered)
+
+			// The wire name never reaches the output: it names no Lua type, and
+			// nothing declares it.
+			assert.NotContains(t, definitions, "entity_ref")
+			assert.Contains(t, definitions, "---@field set fun(key: string, value: "+testCase.wantType+"): boolean")
+			assert.Contains(t, definitions, "---@field get fun(key: string): "+testCase.wantType+" #")
+			assertLuaDefinitionsDeclareEveryType(t, definitions)
+		})
+	}
+}
+
+// assertLuaDefinitionsDeclareEveryType checks the invariant the memory-type
+// rendering exists to hold: every type a field references is either a Lua
+// builtin or declared in the same file. A dangling name is what LuaLS reports
+// as "Undefined type or alias".
+func assertLuaDefinitionsDeclareEveryType(t *testing.T, definitions string) {
+	t.Helper()
+
+	declared := map[string]bool{}
+	for line := range strings.SplitSeq(definitions, "\n") {
+		for _, prefix := range []string{"---@class ", "---@alias "} {
+			if name, found := strings.CutPrefix(line, prefix); found {
+				declared[strings.Fields(name)[0]] = true
+			}
+		}
+	}
+	builtin := map[string]bool{
+		"any": true, "boolean": true, "integer": true, "number": true,
+		"string": true, "table": true, "nil": true, "function": true,
+		"fun": true, "unknown": true, "self": true,
+	}
+	for line := range strings.SplitSeq(definitions, "\n") {
+		if !strings.HasPrefix(line, "---@field ") {
+			continue
+		}
+		// Keep the type expression: drop the @field tag, the member name, and
+		// any trailing description.
+		expression := strings.TrimPrefix(line, "---@field ")
+		if index := strings.Index(expression, " "); index >= 0 {
+			expression = expression[index+1:]
+		}
+		expression, _, _ = strings.Cut(expression, " # ")
+		for _, token := range strings.FieldsFunc(expression, func(letter rune) bool {
+			return (letter < 'a' || letter > 'z') && (letter < 'A' || letter > 'Z') &&
+				(letter < '0' || letter > '9') && letter != '.' && letter != '_'
+		}) {
+			if builtin[token] || declared[token] {
+				continue
+			}
+			// A parameter name reads as a token too, and only a dotted or
+			// capitalised name can be one of this renderer's own types.
+			if !strings.Contains(token, ".") {
+				continue
+			}
+			t.Errorf("type %q is referenced but never declared:\n  %s", token, line)
+		}
+	}
+}
