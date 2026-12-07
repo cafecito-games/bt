@@ -267,19 +267,18 @@ func BenchmarkTickMixedTown(b *testing.B) {
 	luaRuntime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
 	require.NoError(b, err)
 
+	tick := &Tick{Lua: luaRuntime}
+
 	b.ReportAllocs()
 	for iteration := 0; b.Loop(); iteration++ {
-		tickNumber := int64(iteration + 1)
-		luaRuntime.BeginTick(tickNumber)
+		tick.Number = int64(iteration + 1)
+		luaRuntime.BeginTick(tick.Number)
 		for index := range population {
 			entity := &population[index]
 			entity.refresh()
-			entity.Root.Tick(&Tick{
-				Number:     tickNumber,
-				Blackboard: entity.Blackboard,
-				Env:        entity.World,
-				Lua:        luaRuntime,
-			})
+			tick.Blackboard = entity.Blackboard
+			tick.Env = entity.World
+			entity.Root.Tick(tick)
 		}
 	}
 	b.ReportMetric(float64(entities), "entities")
