@@ -47,6 +47,16 @@ func (call *HostCall) Arg(index int) luascript.Value {
 	return call.raw.Arg(call.offset + index)
 }
 
+// TableArg returns a read-only zero-copy view over the Lua table at zero-based
+// argument index, or a zero TableView and false if the argument is missing,
+// not a Lua table, or the HostCall is no longer active.
+func (call *HostCall) TableArg(index int) (luascript.TableView, bool) {
+	if call == nil || call.raw == nil || index < 0 {
+		return luascript.TableView{}, false
+	}
+	return call.raw.TableArg(call.offset + index)
+}
+
 // ArgInt extracts an integer argument at zero-based index.
 func (call *HostCall) ArgInt(index int) (int64, error) {
 	value := call.Arg(index)
@@ -149,6 +159,7 @@ type LuaSession[B, E any] struct {
 	cachedGroupsDirty bool
 	customData        any
 	intents           intentBuffer[E]
+	eventArena        eventPayloadArena
 	cachedGroups      []any
 }
 
@@ -1294,6 +1305,9 @@ func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]
 	}
 	if len(invocation.session.intents.entries) > 0 {
 		invocation.session.intents.reset()
+	}
+	if len(invocation.session.eventArena.values) > 0 || len(invocation.session.eventArena.fields) > 0 {
+		invocation.session.eventArena.reset()
 	}
 	if invocation.session.cachedGroupsDirty {
 		clear(invocation.session.cachedGroups)

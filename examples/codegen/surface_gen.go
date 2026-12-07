@@ -717,14 +717,15 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			arg1, err := effectFilterFromLua(call.Arg(1), 1)
+			var arg1Storage effectFilterStorage
+			arg1Present, err := effectFilterFromLuaCall(call, 1, &arg1Storage)
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			if arg1 == nil {
+			if !arg1Present {
 				return luascript.Nil(), fmt.Errorf("argument #%d: %s is required", 2, "EffectFilter")
 			}
-			result := resolveGroup(session).BoostUnless(bt.SessionIntents(session), Stat(arg0), *arg1)
+			result := resolveGroup(session).BoostUnless(bt.SessionIntents(session), Stat(arg0), arg1Storage.value)
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("flee", bt.LuaActionDoc{
@@ -950,85 +951,134 @@ func RegisterSquadMethods[E any](bridge *bt.LuaBridge[Squad, E], resolve func(*b
 		})
 }
 
-// effectFilterFromLua decodes EffectFilter from the table a leaf authored. A key the
-// declaration does not name, a member of the wrong type, and a member the
+// effectFilterStorage co-locates EffectFilter and backing storage for its optional fields so
+// callers avoid separate per-field heap allocations.
+type effectFilterStorage struct {
+	value         EffectFilter
+	fieldID       string
+	fieldModifier modifierFilterStorage
+}
+
+// effectFilterFromLuaCall decodes EffectFilter from a zero-copy table argument into storage.
+func effectFilterFromLuaCall(call *bt.HostCall, argument int, storage *effectFilterStorage) (bool, error) {
+	if view, ok := call.TableArg(argument); ok {
+		return true, effectFilterFromLua(view, argument, storage)
+	}
+	value := call.Arg(argument)
+	if value.IsNil() {
+		return false, nil
+	}
+	return false, fmt.Errorf("argument #%d: %w", argument+1, bt.LuaRecordExpectedTableError("EffectFilter", value))
+}
+
+// effectFilterFromLua decodes EffectFilter from the table a leaf authored into storage. A key
+// the declaration does not name, a member of the wrong type, and a member the
 // table omits that is not a pointer are each refused, so which keys a leaf
 // may leave out is exactly what the editor's class says. Rules about which
 // combinations are meaningful stay with EffectFilter itself.
-func effectFilterFromLua(value luascript.Value, argument int) (*EffectFilter, error) {
-	if value.IsNil() {
-		return nil, nil
-	}
-	members, err := bt.LuaRecordFields(value, "EffectFilter", effectFilterFields)
-	if err != nil {
-		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
-	}
-	decoded := &EffectFilter{}
-	if member, present := members.Get("mode"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordString("EffectFilter", "mode", member)
-		if err != nil {
-			return nil, err
-		}
-		decoded.Mode = string(decodedMember)
+func effectFilterFromLua(view luascript.TableView, argument int, storage *effectFilterStorage) error {
+	decoded := &storage.value
+	matched := 0
+	if raw, ok := view.String("mode"); ok {
+		matched++
+		decoded.Mode = raw
 	} else {
-		return nil, bt.LuaRecordMissing("EffectFilter", "mode")
-	}
-	if member, present := members.Get("id"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordString("EffectFilter", "id", member)
-		if err != nil {
-			return nil, err
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "EffectFilter", effectFilterFields); err != nil {
+			return err
 		}
-		converted := string(decodedMember)
-		decoded.ID = &converted
-	}
-	if member, present := members.Get("modifier"); present && !member.IsNil() {
-		nested, err := modifierFilterFromLua(member, argument)
-		if err != nil {
-			return nil, err
+		if member, present := view.Get("mode"); present && !member.IsNil() {
+			return bt.LuaRecordTypeError("EffectFilter", "mode", "a string", member)
 		}
-		decoded.Modifier = nested
+		return bt.LuaRecordMissing("EffectFilter", "mode")
 	}
-	return decoded, nil
+	if raw, ok := view.String("id"); ok {
+		matched++
+		storage.fieldID = raw
+		decoded.ID = &storage.fieldID
+	} else if view.Has("id") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "EffectFilter", effectFilterFields); err != nil {
+			return err
+		}
+		member, _ := view.Get("id")
+		return bt.LuaRecordTypeError("EffectFilter", "id", "a string", member)
+	}
+	if nestedView, ok := view.Table("modifier"); ok {
+		matched++
+		if err := modifierFilterFromLua(nestedView, argument, &storage.fieldModifier); err != nil {
+			return err
+		}
+		decoded.Modifier = &storage.fieldModifier.value
+	} else if view.Has("modifier") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "EffectFilter", effectFilterFields); err != nil {
+			return err
+		}
+		member, _ := view.Get("modifier")
+		return fmt.Errorf("argument #%d: %w", argument+1, bt.LuaRecordExpectedTableError("ModifierFilter", member))
+	}
+	if matched != view.Len() {
+		return bt.LuaRecordCheckUnknownKeys(view, argument, "EffectFilter", effectFilterFields)
+	}
+	return nil
 }
 
-// modifierFilterFromLua decodes ModifierFilter from the table a leaf authored. A key the
-// declaration does not name, a member of the wrong type, and a member the
+// modifierFilterStorage co-locates ModifierFilter and backing storage for its optional fields so
+// callers avoid separate per-field heap allocations.
+type modifierFilterStorage struct {
+	value                  ModifierFilter
+	fieldValue             float64
+	fieldMinRemainingTicks int32
+}
+
+// modifierFilterFromLua decodes ModifierFilter from the table a leaf authored into storage. A key
+// the declaration does not name, a member of the wrong type, and a member the
 // table omits that is not a pointer are each refused, so which keys a leaf
 // may leave out is exactly what the editor's class says. Rules about which
 // combinations are meaningful stay with ModifierFilter itself.
-func modifierFilterFromLua(value luascript.Value, argument int) (*ModifierFilter, error) {
-	if value.IsNil() {
-		return nil, nil
-	}
-	members, err := bt.LuaRecordFields(value, "ModifierFilter", modifierFilterFields)
-	if err != nil {
-		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
-	}
-	decoded := &ModifierFilter{}
-	if member, present := members.Get("stat"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordString("ModifierFilter", "stat", member)
-		if err != nil {
-			return nil, err
-		}
-		decoded.Stat = Stat(decodedMember)
+func modifierFilterFromLua(view luascript.TableView, argument int, storage *modifierFilterStorage) error {
+	decoded := &storage.value
+	matched := 0
+	if raw, ok := view.String("stat"); ok {
+		matched++
+		decoded.Stat = Stat(raw)
 	} else {
-		return nil, bt.LuaRecordMissing("ModifierFilter", "stat")
-	}
-	if member, present := members.Get("value"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordFloat("ModifierFilter", "value", member)
-		if err != nil {
-			return nil, err
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "ModifierFilter", modifierFilterFields); err != nil {
+			return err
 		}
-		converted := float64(decodedMember)
-		decoded.Value = &converted
-	}
-	if member, present := members.Get("min_remaining_ticks"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordInt("ModifierFilter", "min_remaining_ticks", member, -2147483648, 2147483647)
-		if err != nil {
-			return nil, err
+		if member, present := view.Get("stat"); present && !member.IsNil() {
+			return bt.LuaRecordTypeError("ModifierFilter", "stat", "a string", member)
 		}
-		converted := int32(decodedMember)
-		decoded.MinRemainingTicks = &converted
+		return bt.LuaRecordMissing("ModifierFilter", "stat")
 	}
-	return decoded, nil
+	if raw, ok := view.Float("value"); ok {
+		matched++
+		if err := bt.LuaRecordCheckFiniteFloat("ModifierFilter", "value", raw); err != nil {
+			return err
+		}
+		storage.fieldValue = raw
+		decoded.Value = &storage.fieldValue
+	} else if view.Has("value") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "ModifierFilter", modifierFilterFields); err != nil {
+			return err
+		}
+		member, _ := view.Get("value")
+		return bt.LuaRecordTypeError("ModifierFilter", "value", "a number", member)
+	}
+	if raw, ok := view.Int("min_remaining_ticks"); ok {
+		matched++
+		if raw < -2147483648 || raw > 2147483647 {
+			return bt.LuaRecordIntRangeError("ModifierFilter", "min_remaining_ticks", raw, -2147483648, 2147483647)
+		}
+		storage.fieldMinRemainingTicks = int32(raw)
+		decoded.MinRemainingTicks = &storage.fieldMinRemainingTicks
+	} else if view.Has("min_remaining_ticks") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "ModifierFilter", modifierFilterFields); err != nil {
+			return err
+		}
+		member, _ := view.Get("min_remaining_ticks")
+		return bt.LuaRecordTypeError("ModifierFilter", "min_remaining_ticks", "an integer", member)
+	}
+	if matched != view.Len() {
+		return bt.LuaRecordCheckUnknownKeys(view, argument, "ModifierFilter", modifierFilterFields)
+	}
+	return nil
 }

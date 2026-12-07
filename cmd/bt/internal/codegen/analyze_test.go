@@ -422,9 +422,13 @@ func TestEmitPoolsHandlesCachesFieldDocsAndHandlesGroupReceivers(t *testing.T) {
 	assert.Contains(t, source, "return luascript.Int(index), call.NewHandle(itemHandleType, &records[index-1]), nil")
 	assert.Contains(t, source, "func pointField(value *Point, field string) luascript.Value")
 
-	// Field docs are cached package-level slices referenced directly by decoders.
+	// Field docs are cached package-level slices referenced directly by decoders,
+	// which decode straight from a zero-copy TableView into stack-owned storage.
 	assert.Contains(t, source, "var filterFields = []bt.LuaFieldDoc{")
-	assert.Contains(t, source, `bt.LuaRecordFields(value, "Filter", filterFields)`)
+	assert.Contains(t, source, "type filterStorage struct {")
+	assert.Contains(t, source, "func filterFromLuaCall(call *bt.HostCall, argument int, storage *filterStorage) (bool, error)")
+	assert.Contains(t, source, "func filterFromLua(view luascript.TableView, argument int, storage *filterStorage) error")
+	assert.Contains(t, source, `bt.LuaRecordCheckUnknownKeys(view, argument, "Filter", filterFields)`)
 	assert.NotContains(t, source, "filterFields()")
 }
 

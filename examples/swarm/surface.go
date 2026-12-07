@@ -100,7 +100,15 @@ type World struct {
 	Signals int32
 	// Events collects what leaves emitted on the engine's events channel this
 	// tick, in emission order.
-	Events []bt.Event
+	Events []RecordedEvent
+}
+
+// RecordedEvent is one event observed by the synchronous event view sink
+// without allocating a detached map[string]any payload.
+type RecordedEvent struct {
+	Name      string
+	Tick      int64
+	Sightings int64
 }
 
 // Town is the host blackboard: state every node in one entity's tree shares,
