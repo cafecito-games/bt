@@ -99,6 +99,9 @@ type Type struct {
 	// Record names the struct type this value projects, when API is table or
 	// list<table>.
 	Record string
+	// RecordClass is the Lua class name the struct named by Record renders as.
+	// It differs from Record when the type carries a //bt:class override.
+	RecordClass string
 	// Enum marks a named string type with a closed constant vocabulary.
 	Enum bool
 	// Handle marks a record parameter wrapped in bt.Handle, which Lua must pass
@@ -118,7 +121,12 @@ type Type struct {
 
 // Record is a struct type projected into a Lua table.
 type Record struct {
-	GoName      string
+	GoName string
+	// Class is the Lua class name designers read, which a //bt:class directive
+	// may set independently of GoName. It defaults to GoName. Generated Go
+	// identifiers stay derived from GoName, so an override moves only the
+	// editor-facing surface.
+	Class       string
 	Description string
 	Fields      []RecordField
 }

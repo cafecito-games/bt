@@ -271,8 +271,34 @@ is an editor error.
 round-trip through a Lua integer, and silently truncating a host value is worse
 than refusing to generate for it.
 
-`//bt:name other_name` overrides a name camel-to-snake cannot produce. It is
-the only directive, and most surfaces never need it.
+`//bt:name other_name` overrides a name camel-to-snake cannot produce, and
+`//bt:class OtherName` overrides the class name a record projects as. Those are
+the only two directives, and most surfaces never need either.
+
+### Naming a record's class
+
+A record's editor class is its Go type name, which is usually what you want.
+When it is not -- a host whose domain already owns the good name, so the
+projection has to be called something else in Go -- `//bt:class` lets the two
+names differ:
+
+```go
+// LuaSummonerTarget is the target this mob's summoner is engaging.
+//
+//bt:class SummonerTarget
+type LuaSummonerTarget struct { ... }
+```
+
+The Go type stays `LuaSummonerTarget`, so it still reads in Go as the
+sandbox-facing struct, while designers get `BT.SummonerTarget` instead of
+`BT.LuaSummonerTarget` inside a namespace that already says `BT`. The directive
+moves only the editor-facing name: generated Go identifiers stay derived from
+the Go type.
+
+It fails closed. A class that is not a plain identifier, two records claiming
+one class, a class that collides with a parameter enum's alias, and the
+directive on anything the surface does not project as a record are each refused
+at generate time, naming the Go declaration at fault.
 
 ### Documenting a parameter
 
