@@ -15,6 +15,10 @@ type Tick[B, E any] struct {
 	// to reset per-tick aggregate execution and memory budgets and to tag fault
 	// diagnostics.
 	Number int64
+	// Owner is an opaque host-defined identifier (such as an entity ID) for
+	// the subject of this tick. The engine never interprets Owner; it is copied
+	// verbatim into any LuaFault raised during this tick.
+	Owner uint64
 	// Blackboard is the persistent per-entity working memory shared across
 	// ticks of this behavior tree instance.
 	Blackboard *Blackboard[B]

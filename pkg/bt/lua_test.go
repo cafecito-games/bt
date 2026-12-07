@@ -4,6 +4,7 @@
 package bt_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strconv"
@@ -1457,6 +1458,185 @@ end
 	require.NotNil(t, got)
 	assert.Equal(t, int32(99), got.id)
 	assert.Equal(t, int32(1), fallbackCalls)
+}
+
+func TestLuaFaultOwnerAttribution(t *testing.T) {
+	t.Parallel()
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]()
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:always-error",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx, args)
+	error("entity fault")
+end
+`),
+	}
+	treeJSON := []byte(`{"schema_version":1,"name":"owner-fault","root":{"type":"lua:always-error"}}`)
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"owner-fault.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	root := treeSet.MustBuild("owner-fault", bt.Empty{})
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	firstBlackboard := &bt.Blackboard[bt.Empty]{}
+	secondBlackboard := &bt.Blackboard[bt.Empty]{}
+
+	assert.Equal(t, bt.Failure, root.Tick(&bt.Tick[bt.Empty, bt.Empty]{
+		Number:     7,
+		Owner:      101,
+		Blackboard: firstBlackboard,
+		Lua:        runtime,
+	}))
+	assert.Equal(t, bt.Failure, root.Tick(&bt.Tick[bt.Empty, bt.Empty]{
+		Number:     7,
+		Owner:      202,
+		Blackboard: secondBlackboard,
+		Lua:        runtime,
+	}))
+
+	faults := runtime.Faults()
+	require.Len(t, faults, 2)
+	assert.Equal(t, int64(7), faults[0].Tick)
+	assert.Equal(t, uint64(101), faults[0].Owner)
+	assert.Equal(t, bt.LuaFaultRuntimeError, faults[0].Reason)
+	assert.Equal(t, int64(7), faults[1].Tick)
+	assert.Equal(t, uint64(202), faults[1].Owner)
+	assert.Equal(t, bt.LuaFaultRuntimeError, faults[1].Reason)
+	assert.Equal(t, faults[0].NodePath, faults[1].NodePath)
+	assert.Equal(t, faults[0].LeafType, faults[1].LeafType)
+}
+
+func TestLuaFaultOwnerPreCallTickBudgetExhausted(t *testing.T) {
+	t.Parallel()
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]()
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:spin",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx, args)
+	while true do end
+end
+`),
+	}
+	treeJSON := []byte(`{"schema_version":1,"name":"budget-owner","root":{"type":"lua:spin"}}`)
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"budget-owner.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	limits := bt.DefaultLuaLimits()
+	limits.MaxExecutionUnitsPerCall = 2000
+	limits.TickExecutionUnitBudget = 500
+	runtime, err := bt.NewLuaRuntime(limits)
+	require.NoError(t, err)
+
+	root := treeSet.MustBuild("budget-owner", bt.Empty{})
+
+	assert.Equal(t, bt.Failure, root.Tick(&bt.Tick[bt.Empty, bt.Empty]{
+		Number:     3,
+		Owner:      1001,
+		Blackboard: &bt.Blackboard[bt.Empty]{},
+		Lua:        runtime,
+	}))
+	assert.Equal(t, bt.Failure, root.Tick(&bt.Tick[bt.Empty, bt.Empty]{
+		Number:     3,
+		Owner:      2002,
+		Blackboard: &bt.Blackboard[bt.Empty]{},
+		Lua:        runtime,
+	}))
+
+	faults := runtime.Faults()
+	require.Len(t, faults, 2)
+
+	assert.Equal(t, int64(3), faults[0].Tick)
+	assert.Equal(t, uint64(1001), faults[0].Owner)
+	assert.Equal(t, bt.LuaFaultTickBudgetExhausted, faults[0].Reason)
+	assert.Positive(t, faults[0].ExecutionUnits)
+
+	assert.Equal(t, int64(3), faults[1].Tick)
+	assert.Equal(t, uint64(2002), faults[1].Owner)
+	assert.Equal(t, bt.LuaFaultTickBudgetExhausted, faults[1].Reason)
+	assert.Zero(t, faults[1].ExecutionUnits)
+}
+
+func TestLuaFaultOwnerJSONSerialization(t *testing.T) {
+	t.Parallel()
+
+	zeroOwnerFault := bt.LuaFault{
+		Tick:       1,
+		TreeSource: "tree.json",
+		NodePath:   "root",
+		LeafType:   "lua:test",
+		Reason:     bt.LuaFaultRuntimeError,
+		Detail:     "boom",
+	}
+	encodedZero, err := json.Marshal(zeroOwnerFault)
+	require.NoError(t, err)
+
+	var decodedMap map[string]any
+	require.NoError(t, json.Unmarshal(encodedZero, &decodedMap))
+	_, hasOwnerKey := decodedMap["owner"]
+	assert.False(t, hasOwnerKey, "zero Owner must omit owner key from JSON")
+
+	nonZeroOwnerFault := zeroOwnerFault
+	nonZeroOwnerFault.Owner = 0x123456789abcdef0
+	encodedNonZero, err := json.Marshal(nonZeroOwnerFault)
+	require.NoError(t, err)
+	assert.Contains(t, string(encodedNonZero), `"owner":1311768467463790320`)
+
+	var roundTripped bt.LuaFault
+	require.NoError(t, json.Unmarshal(encodedNonZero, &roundTripped))
+	assert.Equal(t, nonZeroOwnerFault, roundTripped)
+}
+
+func TestLuaFaultOwnerRetainedAcrossRingBufferOverflow(t *testing.T) {
+	t.Parallel()
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]()
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:ring-error",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx, args)
+	error("overflow fault")
+end
+`),
+	}
+	treeJSON := []byte(`{"schema_version":1,"name":"ring-owner","root":{"type":"lua:ring-error"}}`)
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"ring-owner.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	limits := bt.DefaultLuaLimits()
+	limits.MaxRetainedFaults = 2
+	runtime, err := bt.NewLuaRuntime(limits)
+	require.NoError(t, err)
+
+	root := treeSet.MustBuild("ring-owner", bt.Empty{})
+	owners := []uint64{11, 22, 33, 44}
+	for _, owner := range owners {
+		assert.Equal(t, bt.Failure, root.Tick(&bt.Tick[bt.Empty, bt.Empty]{
+			Number:     1,
+			Owner:      owner,
+			Blackboard: &bt.Blackboard[bt.Empty]{},
+			Lua:        runtime,
+		}))
+	}
+
+	faults := runtime.Faults()
+	require.Len(t, faults, 2)
+	assert.Equal(t, uint64(33), faults[0].Owner)
+	assert.Equal(t, uint64(44), faults[1].Owner)
 }
 
 func BenchmarkLuaLeafTick(b *testing.B) {

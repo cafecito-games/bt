@@ -211,3 +211,44 @@ func TestLuaRuntimePinnedHandleLifecycleGCHygieneAndFallbackCall1(t *testing.T) 
 	// Keep luaRuntime reachable across the GC assertion above.
 	runtime.KeepAlive(luaRuntime)
 }
+
+func TestLuaFaultOwnerOnVMResetFailure(t *testing.T) {
+	t.Parallel()
+
+	registry := NewRegistry[Empty, Empty, Empty]()
+	leaf := LuaLeafDescriptor{
+		Type:       "lua:noop",
+		APIVersion: LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx, args)
+	return "success"
+end
+`),
+	}
+	treeJSON := []byte(`{"schema_version":1,"name":"reset-owner","root":{"type":"lua:noop"}}`)
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"reset-owner.json": treeJSON},
+		CompileOptions{LuaLeaves: []LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	luaRuntime, err := NewLuaRuntime(DefaultLuaLimits())
+	require.NoError(t, err)
+	// Force vm.Reset to fail with invalid MaxSourceBytes so the reset fault site runs.
+	luaRuntime.limits.MaxSourceBytes = -1
+
+	root := treeSet.MustBuild("reset-owner", Empty{})
+	status := root.Tick(&Tick[Empty, Empty]{
+		Number:     9,
+		Owner:      777,
+		Blackboard: &Blackboard[Empty]{},
+		Lua:        luaRuntime,
+	})
+	assert.Equal(t, Failure, status)
+
+	faults := luaRuntime.Faults()
+	require.Len(t, faults, 1)
+	assert.Equal(t, int64(9), faults[0].Tick)
+	assert.Equal(t, uint64(777), faults[0].Owner)
+	assert.Equal(t, LuaFaultRuntimeError, faults[0].Reason)
+}
