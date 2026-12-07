@@ -14,6 +14,8 @@ import (
 	"unicode"
 
 	"golang.org/x/tools/go/packages"
+
+	"github.com/cafecito-games/bt/pkg/bt"
 )
 
 const markerPackagePath = "github.com/cafecito-games/bt/pkg/bt"
@@ -126,6 +128,9 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 		return nil, err
 	}
 	if err := analyzer.checkClassDirectives(); err != nil {
+		return nil, err
+	}
+	if err := analyzer.checkChannelDirectives(); err != nil {
 		return nil, err
 	}
 	// Checked after analysis: whether an error matters depends on what this run
@@ -506,23 +511,34 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 	for parameter := range signature.Params().Variables() {
 		parameterNames = append(parameterNames, parameter.Name())
 	}
-	description, parameterDescriptions := splitParameterDocs(a.docs[docKey], parameterNames)
-	if a.requireDocs && description == "" {
-		return nil, fmt.Errorf(
-			"bt codegen: %s has no doc comment; the comment becomes its hover documentation "+
-				"(pass --require-docs=false to allow undocumented members)",
-			docKey,
-		)
-	}
+	// A directive is not documentation, so it is read out of the raw comment
+	// and stripped before the rest is split into the member's description and
+	// its per-parameter hover text. Splitting first would lose a directive
+	// written directly under a parameter line, which runs until a blank line:
+	// the directive would be read as that parameter's documentation, leaking
+	// into the designer's hover text and declaring nothing.
+	doc := a.docs[docKey]
+	description, parameterDescriptions := splitParameterDocs(stripDirectives(doc), parameterNames)
 
 	member := &Member{
 		GoName:      method.Name(),
 		LuaName:     snakeCase(method.Name()),
 		Description: description,
 	}
-	if override, hasOverride := parseNameDirective(description); hasOverride {
+	if override, hasOverride := parseNameDirective(doc); hasOverride {
 		member.LuaName = override
-		member.Description = stripDirectives(description)
+	}
+	channel, err := a.methodChannel(docKey, kind, doc)
+	if err != nil {
+		return nil, err
+	}
+	member.Channel = channel
+	if a.requireDocs && member.Description == "" {
+		return nil, fmt.Errorf(
+			"bt codegen: %s has no doc comment; the comment becomes its hover documentation "+
+				"(pass --require-docs=false to allow undocumented members)",
+			docKey,
+		)
 	}
 
 	seen := map[Injection]bool{}
@@ -828,6 +844,64 @@ func (a *analyzer) registerRecord(named *types.Named, structType *types.Struct) 
 		})
 	}
 	a.surface.Records = append(a.surface.Records, record)
+	return nil
+}
+
+// methodChannel resolves the side-effect channel a member declares with
+// //bt:channel, refusing the directive where it cannot mean anything.
+//
+// A channel says "this call stages onto that channel", which only an action
+// does, so the directive on anything else is a mistake about what the member
+// is rather than a harmless annotation.
+func (a *analyzer) methodChannel(docKey string, kind Kind, doc string) (string, error) {
+	channel, declared := parseChannelDirective(doc)
+	if !declared {
+		return "", nil
+	}
+	if kind != KindAction {
+		return "", fmt.Errorf(
+			"bt codegen: %s %s declares //bt:channel %s, but only an action stages onto a channel; "+
+				"drop the directive or move the method to an ActionGroup",
+			kind, docKey, channel,
+		)
+	}
+	if !luaChannelPattern.MatchString(channel) {
+		return "", fmt.Errorf(
+			"bt codegen: %s declares //bt:channel %q, which must match %s; a channel name is read by "+
+				"editor tooling and spelled like the rest of the Lua surface",
+			docKey, channel, luaChannelPattern,
+		)
+	}
+	if channel == bt.LuaEventsChannel {
+		return "", fmt.Errorf(
+			"bt codegen: %s declares //bt:channel %s, which the engine owns for ctx.emit; a host "+
+				"action staged onto it would be published with the event channel's commit semantics, "+
+				"which the engine does not apply to it. Name the channel after what the action does",
+			docKey, channel,
+		)
+	}
+	return channel, nil
+}
+
+// checkChannelDirectives refuses a //bt:channel on a type declaration, the one
+// place the per-member check cannot see it. Only a method stages, so the
+// directive on a record or an enum names nothing.
+func (a *analyzer) checkChannelDirectives() error {
+	scope := a.pkg.Types.Scope()
+	for _, name := range scope.Names() {
+		if _, isType := scope.Lookup(name).(*types.TypeName); !isType {
+			continue
+		}
+		channel, declared := parseChannelDirective(a.docs[name])
+		if !declared {
+			continue
+		}
+		return fmt.Errorf(
+			"bt codegen: %s declares //bt:channel %s, but a type does not stage; the directive names "+
+				"the channel an action method stages onto",
+			name, channel,
+		)
+	}
 	return nil
 }
 

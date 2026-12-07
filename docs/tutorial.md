@@ -271,9 +271,10 @@ is an editor error.
 round-trip through a Lua integer, and silently truncating a host value is worse
 than refusing to generate for it.
 
-`//bt:name other_name` overrides a name camel-to-snake cannot produce, and
-`//bt:class OtherName` overrides the class name a record projects as. Those are
-the only two directives, and most surfaces never need either.
+`//bt:name other_name` overrides a name camel-to-snake cannot produce,
+`//bt:class OtherName` overrides the class name a record projects as, and
+`//bt:channel name` declares the side-effect channel an action stages onto.
+Those are the only three directives, and most surfaces never need any of them.
 
 ### Naming a record's class
 
@@ -299,6 +300,38 @@ It fails closed. A class that is not a plain identifier, two records claiming
 one class, a class that collides with a parameter enum's alias, and the
 directive on anything the surface does not project as a record are each refused
 at generate time, naming the Go declaration at fault.
+
+### Declaring an action's channel
+
+An action may name the side-effect channel it stages onto, which groups the
+actions that compete for the same host resource. The channel reaches the
+published spec as `LuaActionDoc.Channel`, and the engine lists each channel with
+the actions that feed it under `LuaLeafAPISpec.Channels`, which is what editor
+tooling reads to tell a movement action from a cast one:
+
+```go
+// Chase stages a step toward the tracked target.
+//
+//bt:channel movement
+func (actions *Actions) Chase(stage bt.Intents[*World]) bool { ... }
+```
+
+Several actions may share a channel; the spec lists them under one entry, in
+deterministic order. Omitting the directive declares no channel, which is what
+every action did before the directive existed.
+
+The channel declares the grouping, not a rule: `bt` publishes which actions
+stage onto a channel and enforces nothing about how many of them may accept in
+one leaf invocation. A host that wants one movement action per invocation
+enforces that in its own action bodies.
+
+It fails closed. A channel name that is not `lower_snake_case`, the directive on
+anything that does not stage -- a query, a field, a blackboard member, a type --
+and a host action claiming `events`, which the engine owns for `ctx.emit` and
+publishes with commit semantics it would not apply to a host action, are each
+refused at generate time, naming the Go declaration at fault. An action that
+takes no `bt.Intents` handle is already refused outright, so a channel can never
+be declared by something with no way to stage onto it.
 
 ### Documenting a parameter
 

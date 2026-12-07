@@ -53,6 +53,31 @@ func parseClassDirective(doc string) (string, bool) {
 	return match[1], true
 }
 
+// channelDirective names the side-effect channel an action stages onto, which
+// the published spec groups actions by. The value is captured loosely and
+// validated separately, so a malformed channel is refused by name rather than
+// silently read as no channel at all.
+var channelDirective = regexp.MustCompile(`\bbt:channel\s+(\S+)`)
+
+// luaChannelPattern bounds a //bt:channel value to the same lower_snake_case a
+// //bt:name override accepts, which is how the engine's own "events" channel is
+// spelled. The engine does not constrain channel names, so this is the
+// generator holding a line the engine leaves open rather than an enforced one:
+// a channel name is read by editor tooling, and one that does not look like the
+// rest of the surface is far likelier a typo than a choice.
+var luaChannelPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
+// parseChannelDirective reads a //bt:channel declaration out of a doc comment.
+// The captured value is returned unvalidated; callers check it against
+// luaChannelPattern so the error can name the method that declared it.
+func parseChannelDirective(doc string) (string, bool) {
+	match := channelDirective.FindStringSubmatch(doc)
+	if match == nil {
+		return "", false
+	}
+	return match[1], true
+}
+
 // parameterDocLine matches a per-parameter documentation line, the convention
 // for describing a parameter Go itself has no place to document:
 //

@@ -336,6 +336,9 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 			documentedName = "blackboard." + member.LuaName
 		}
 		fmt.Fprintf(buffer, "\t\tName: %q,\n", documentedName)
+		if member.Channel != "" {
+			fmt.Fprintf(buffer, "\t\tChannel: %q,\n", member.Channel)
+		}
 		if luaParams := luaVisibleParams(member); len(luaParams) > 0 {
 			fmt.Fprintf(buffer, "\t\tParameters: []bt.LuaFunctionParamDoc{\n")
 			for _, parameter := range luaParams {

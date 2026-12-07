@@ -137,6 +137,36 @@ func TestGeneratedSurfaceProducesEditorTypes(t *testing.T) {
 	assert.Contains(t, rendered, "---@field is_boosted fun(stat: BT.Stat): boolean")
 }
 
+// TestGeneratedSurfacePublishesActionChannels is the read side of
+// //bt:channel: the directive on an action reaches the published spec as the
+// action's channel, and the engine groups the actions that share one.
+func TestGeneratedSurfacePublishesActionChannels(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+	spec, err := registry.LuaLeafAPIMetadata()
+	require.NoError(t, err)
+
+	channels := map[string]string{}
+	for _, action := range spec.Actions {
+		channels[action.Name] = action.Channel
+	}
+	assert.Equal(t, "movement", channels["flee"])
+	assert.Equal(t, "movement", channels["retreat"])
+	assert.Empty(t, channels["boost"], "an action that declares no channel publishes none")
+
+	var movement *bt.LuaChannelDoc
+	for index, channel := range spec.Channels {
+		if channel.Name == "movement" {
+			movement = &spec.Channels[index]
+		}
+	}
+	require.NotNil(t, movement, "the declared channel is listed in the published spec")
+	assert.Equal(t, []string{"flee", "retreat"}, movement.Actions,
+		"both actions that declare the channel are listed under it, in deterministic order")
+}
+
 // TestCommittedDefinitionsAreCurrent keeps the file a designer's editor reads
 // in step with the host surface, and with -update-golden writes it. Regenerate
 // with `go generate ./examples/codegen`.
