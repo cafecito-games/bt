@@ -190,6 +190,9 @@ type LuaRuntime struct {
 	limits                 LuaLimits
 	vm                     *luascript.VM
 	pinnedValues           map[luascript.Value]luascript.PinnedValue
+	pinnedEmptyArgs        luascript.PinnedValue
+	lastPinnedKey          luascript.Value
+	lastPinnedValue        luascript.PinnedValue
 	pinnedHandleTypes      map[*luascript.HandleType]struct{}
 	boundBridges           map[any]any
 	lastBoundKey           any
@@ -387,18 +390,31 @@ func (runtime *LuaRuntime) Pin(value luascript.Value) (luascript.PinnedValue, er
 	if runtime == nil || runtime.vm == nil {
 		return luascript.Nil(), errors.New("bt: nil LuaRuntime")
 	}
+	if value == emptyLuaArgsValue && !runtime.pinnedEmptyArgs.IsNil() {
+		return runtime.pinnedEmptyArgs, nil
+	}
+	if !runtime.lastPinnedValue.IsNil() && runtime.lastPinnedKey == value {
+		return runtime.lastPinnedValue, nil
+	}
 	if pinned, exists := runtime.pinnedValues[value]; exists {
+		runtime.lastPinnedKey = value
+		runtime.lastPinnedValue = pinned
 		return pinned, nil
 	}
 	pinned, err := runtime.vm.Pin(value)
 	if err != nil {
 		return luascript.Nil(), err
 	}
+	if value == emptyLuaArgsValue {
+		runtime.pinnedEmptyArgs = pinned
+	}
 	if len(runtime.pinnedValues) < maxPinnedValuesPerRuntime {
 		if runtime.pinnedValues == nil {
 			runtime.pinnedValues = make(map[luascript.Value]luascript.PinnedValue, 16)
 		}
 		runtime.pinnedValues[value] = pinned
+		runtime.lastPinnedKey = value
+		runtime.lastPinnedValue = pinned
 	}
 	return pinned, nil
 }
@@ -428,11 +444,31 @@ func (runtime *LuaRuntime) PinHandleType(handleType *luascript.HandleType) error
 	return nil
 }
 
+func (runtime *LuaRuntime) pinEmptyArgs() luascript.Value {
+	if !runtime.pinnedEmptyArgs.IsNil() {
+		return runtime.pinnedEmptyArgs
+	}
+	pinned, err := runtime.vm.Pin(emptyLuaArgsValue)
+	if err != nil {
+		return emptyLuaArgsValue
+	}
+	runtime.pinnedEmptyArgs = pinned
+	return pinned
+}
+
 func (runtime *LuaRuntime) pinValue(value luascript.Value) luascript.Value {
 	if value.IsNil() {
 		return value
 	}
+	if value == emptyLuaArgsValue {
+		return runtime.pinEmptyArgs()
+	}
+	if !runtime.lastPinnedValue.IsNil() && runtime.lastPinnedKey == value {
+		return runtime.lastPinnedValue
+	}
 	if pinned, exists := runtime.pinnedValues[value]; exists {
+		runtime.lastPinnedKey = value
+		runtime.lastPinnedValue = pinned
 		return pinned
 	}
 	if len(runtime.pinnedValues) >= maxPinnedValuesPerRuntime {
@@ -446,6 +482,8 @@ func (runtime *LuaRuntime) pinValue(value luascript.Value) luascript.Value {
 		runtime.pinnedValues = make(map[luascript.Value]luascript.PinnedValue, 16)
 	}
 	runtime.pinnedValues[value] = pinned
+	runtime.lastPinnedKey = value
+	runtime.lastPinnedValue = pinned
 	return pinned
 }
 
@@ -478,7 +516,12 @@ func (node *luaLeafNode[B, E]) tickWithFallbackVM(tick *Tick[B, E]) Status {
 	limits := DefaultLuaLimits()
 	compiledBridge := node.leaf.compiledBridge
 	boundBridge := compiledBridge.bindToRuntime(runtime)
-	argsValue := runtime.pinValue(node.argsValue)
+	var argsValue luascript.Value
+	if len(node.paramKeys) == 0 {
+		argsValue = runtime.pinEmptyArgs()
+	} else {
+		argsValue = runtime.pinValue(node.argsValue)
+	}
 	if err := runtime.vm.Reset(luascript.Limits{
 		MaxSourceBytes:    limits.MaxSourceBytes,
 		MaxExecutionUnits: limits.MaxExecutionUnitsPerCall,
@@ -535,7 +578,12 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 	// applies per-call limits so subsequent ticks reuse the pinned structures.
 	compiledBridge := node.leaf.compiledBridge
 	boundBridge := compiledBridge.bindToRuntime(runtime)
-	argsValue := runtime.pinValue(node.argsValue)
+	var argsValue luascript.Value
+	if len(node.paramKeys) == 0 {
+		argsValue = runtime.pinEmptyArgs()
+	} else {
+		argsValue = runtime.pinValue(node.argsValue)
+	}
 
 	if err := runtime.vm.Reset(luascript.Limits{
 		MaxSourceBytes:    runtime.limits.MaxSourceBytes,

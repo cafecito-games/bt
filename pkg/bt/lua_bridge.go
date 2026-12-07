@@ -988,8 +988,8 @@ func (compiled *compiledLuaBridge[B, E]) newBoundBridge(pinVM *luascript.VM) *bo
 		}))
 	}
 
-	selectShared := func(invocation *luaInvocation[B, E]) *stagedMemoryScope { return &invocation.stagedShared }
-	selectState := func(invocation *luaInvocation[B, E]) *stagedMemoryScope { return &invocation.stagedState }
+	selectShared := func(invocation *luaInvocation[B, E]) *stagedMemoryScope { return invocation.sharedScope() }
+	selectState := func(invocation *luaInvocation[B, E]) *stagedMemoryScope { return invocation.stateScope() }
 
 	sharedGet := makeMemoryGet("blackboard.custom", selectShared)
 	sharedSet := makeMemorySet("blackboard.custom", selectShared)
@@ -1145,24 +1145,65 @@ func luaBoolResult(value bool) []luascript.Value {
 }
 
 type luaInvocation[B, E any] struct {
-	bridge           *LuaBridge[B, E]
-	compiled         *compiledLuaBridge[B, E]
-	bound            *boundLuaBridge[B, E]
-	stagedData       B
-	session          LuaSession[B, E]
-	contextCache     map[string]luascript.Value
-	blackboardCache  map[string]luascript.Value
-	blackboardHandle luascript.Value
-	stagedShared     stagedMemoryScope
-	stagedState      stagedMemoryScope
-	callArgs         [2]luascript.Value
-	resultBuffer     [2]luascript.Value
-	singleResult     [1]luascript.Value
-	hostCall         HostCall
-	hostCalls        int
-	maxHostCalls     int
-	fatalFaultReason LuaFaultReason
-	fatalFaultDetail string
+	bridge            *LuaBridge[B, E]
+	compiled          *compiledLuaBridge[B, E]
+	bound             *boundLuaBridge[B, E]
+	node              *luaLeafNode[B, E]
+	blackboard        *Blackboard[B]
+	stagedData        B
+	session           LuaSession[B, E]
+	contextCache      map[string]luascript.Value
+	blackboardCache   map[string]luascript.Value
+	blackboardHandle  luascript.Value
+	stagedShared      stagedMemoryScope
+	stagedState       stagedMemoryScope
+	treeReplaced      bool
+	sharedInitialized bool
+	stateInitialized  bool
+	callArgs          [2]luascript.Value
+	resultBuffer      [2]luascript.Value
+	singleResult      [1]luascript.Value
+	hostCall          HostCall
+	hostCalls         int
+	maxHostCalls      int
+	fatalFaultReason  LuaFaultReason
+	fatalFaultDetail  string
+}
+
+func (invocation *luaInvocation[B, E]) sharedScope() *stagedMemoryScope {
+	if !invocation.sharedInitialized {
+		var committedShared *MemoryScope
+		if !invocation.treeReplaced {
+			committedShared = invocation.blackboard.shared
+		}
+		invocation.stagedShared.init(
+			invocation.node.treeSharedSchema,
+			invocation.node.source,
+			committedShared,
+			invocation.bridge.memoryPolicy,
+			invocation.bridge.maxSharedKeys,
+		)
+		invocation.sharedInitialized = true
+	}
+	return &invocation.stagedShared
+}
+
+func (invocation *luaInvocation[B, E]) stateScope() *stagedMemoryScope {
+	if !invocation.stateInitialized {
+		var committedNodeState *MemoryScope
+		if !invocation.treeReplaced && invocation.blackboard.nodeState != nil {
+			committedNodeState = invocation.blackboard.nodeState[invocation.node.nodePath]
+		}
+		invocation.stagedState.init(
+			invocation.node.leaf.stateSchema,
+			invocation.node.source,
+			committedNodeState,
+			invocation.bridge.memoryPolicy,
+			invocation.bridge.maxStateKeys,
+		)
+		invocation.stateInitialized = true
+	}
+	return &invocation.stagedState
 }
 
 func (invocation *luaInvocation[B, E]) returnSingle(value luascript.Value) []luascript.Value {
@@ -1181,6 +1222,8 @@ func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]
 	invocation.bridge = nil
 	invocation.compiled = nil
 	invocation.bound = nil
+	invocation.node = nil
+	invocation.blackboard = nil
 	var zeroData B
 	invocation.stagedData = zeroData
 	var zeroEnv E
@@ -1205,8 +1248,15 @@ func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]
 		clear(invocation.blackboardCache)
 	}
 	invocation.blackboardHandle = luascript.Value{}
-	invocation.stagedShared.resetRefs()
-	invocation.stagedState.resetRefs()
+	if invocation.sharedInitialized {
+		invocation.stagedShared.resetRefs()
+		invocation.sharedInitialized = false
+	}
+	if invocation.stateInitialized {
+		invocation.stagedState.resetRefs()
+		invocation.stateInitialized = false
+	}
+	invocation.treeReplaced = false
 	invocation.callArgs = [2]luascript.Value{}
 	invocation.resultBuffer = [2]luascript.Value{}
 	invocation.singleResult = [1]luascript.Value{}
@@ -1478,16 +1528,11 @@ func (node *luaLeafNode[B, E]) executeInVM(
 		(blackboard.shared.schema != nil || blackboard.shared.treeIdentity != "") &&
 		(blackboard.shared.schema != node.treeSharedSchema || blackboard.shared.treeIdentity != node.source)
 
-	var committedShared *MemoryScope
-	var committedNodeState *MemoryScope
-	if !treeReplaced {
-		committedShared = blackboard.shared
-		if blackboard.nodeState != nil {
-			committedNodeState = blackboard.nodeState[node.nodePath]
-		}
-	}
-	invocation.stagedShared.init(node.treeSharedSchema, node.source, committedShared, bridge.memoryPolicy, bridge.maxSharedKeys)
-	invocation.stagedState.init(node.leaf.stateSchema, node.source, committedNodeState, bridge.memoryPolicy, bridge.maxStateKeys)
+	invocation.node = node
+	invocation.blackboard = blackboard
+	invocation.treeReplaced = treeReplaced
+	invocation.sharedInitialized = false
+	invocation.stateInitialized = false
 
 	boundBridge.active = invocation
 	defer invocation.cleanup(boundBridge)
@@ -1551,14 +1596,24 @@ func (node *luaLeafNode[B, E]) executeInVM(
 		blackboard.shared = nil
 		blackboard.nodeState = nil
 	}
-	if (node.treeSharedSchema != nil && len(node.treeSharedSchema.orderedKeys) > 0) || invocation.stagedShared.dirty || treeReplaced {
-		blackboard.shared = invocation.stagedShared.commit()
+	hasSharedSchema := node.treeSharedSchema != nil && len(node.treeSharedSchema.orderedKeys) > 0
+	if treeReplaced ||
+		(invocation.sharedInitialized && invocation.stagedShared.dirty) ||
+		(hasSharedSchema && (blackboard.shared == nil || blackboard.shared.schema != node.treeSharedSchema || blackboard.shared.treeIdentity != node.source)) {
+		blackboard.shared = invocation.sharedScope().commit()
 	}
-	if (node.leaf.stateSchema != nil && len(node.leaf.stateSchema.orderedKeys) > 0) || invocation.stagedState.dirty || committedNodeState != nil {
+	hasStateSchema := node.leaf.stateSchema != nil && len(node.leaf.stateSchema.orderedKeys) > 0
+	var committedNodeState *MemoryScope
+	if !treeReplaced && blackboard.nodeState != nil {
+		committedNodeState = blackboard.nodeState[node.nodePath]
+	}
+	if (invocation.stateInitialized && invocation.stagedState.dirty) ||
+		(hasStateSchema && committedNodeState == nil) ||
+		(committedNodeState != nil && (committedNodeState.schema != node.leaf.stateSchema || committedNodeState.treeIdentity != node.source)) {
 		if blackboard.nodeState == nil {
 			blackboard.nodeState = make(map[string]*MemoryScope)
 		}
-		blackboard.nodeState[node.nodePath] = invocation.stagedState.commit()
+		blackboard.nodeState[node.nodePath] = invocation.stateScope().commit()
 	}
 
 	if status == Running || status == Success {
