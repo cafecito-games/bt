@@ -141,14 +141,15 @@ type LuaSessionHooks[B, E any] struct {
 
 // LuaSession holds the transactional staging state for one Lua leaf invocation.
 type LuaSession[B, E any] struct {
-	vm               *luascript.VM
-	stagedBlackboard *B
-	env              E
-	tickNumber       int64
-	blackboardDirty  bool
-	customData       any
-	intents          intentBuffer[E]
-	cachedGroups     []any
+	vm                *luascript.VM
+	stagedBlackboard  *B
+	env               E
+	tickNumber        int64
+	blackboardDirty   bool
+	cachedGroupsDirty bool
+	customData        any
+	intents           intentBuffer[E]
+	cachedGroups      []any
 }
 
 // Blackboard returns a pointer to the staged copy of the host blackboard struct B.
@@ -211,6 +212,7 @@ func SessionGroup[B, E, G any](
 		}
 		value := resolve(session)
 		session.cachedGroups[slot] = value
+		session.cachedGroupsDirty = true
 		return value
 	}
 	return resolve(session)
@@ -737,6 +739,9 @@ type compiledLuaBridge[B, E any] struct {
 // without allocating per-call Lua closures.
 type boundLuaBridge[B, E any] struct {
 	active            *luaInvocation[B, E]
+	invocation        luaInvocation[B, E]
+	contextHandle     *luascript.PinnedHandle
+	blackboardHandle  *luascript.PinnedHandle
 	contextMethods    map[string]luascript.Value
 	blackboardMethods map[string]luascript.Value
 	sharedScope       luascript.Value
@@ -881,6 +886,10 @@ func (compiled *compiledLuaBridge[B, E]) bindToRuntime(runtime *LuaRuntime) *bou
 			return bound
 		}
 	}
+	return compiled.bindToRuntimeSlow(runtime)
+}
+
+func (compiled *compiledLuaBridge[B, E]) bindToRuntimeSlow(runtime *LuaRuntime) *boundLuaBridge[B, E] {
 	if runtime.boundBridges != nil {
 		if existing, ok := runtime.boundBridges[compiled]; ok {
 			if bound, typed := existing.(*boundLuaBridge[B, E]); typed {
@@ -892,18 +901,18 @@ func (compiled *compiledLuaBridge[B, E]) bindToRuntime(runtime *LuaRuntime) *bou
 	}
 
 	canCache := len(runtime.boundBridges) < maxBoundBridgesPerRuntime
-	if canCache {
-		runtime.pinHandleType(compiled.contextHandleType)
-		if compiled.blackboardHandleType != nil {
-			runtime.pinHandleType(compiled.blackboardHandleType)
-		}
-	}
 	var pinVM *luascript.VM
 	if canCache {
 		pinVM = runtime.vm
 	}
-	bound := compiled.newBoundBridge(pinVM)
+	bound := compiled.newBoundBridge(runtime.vm, pinVM)
 	if canCache {
+		if bound.contextHandle == nil {
+			runtime.pinHandleType(compiled.contextHandleType)
+		}
+		if compiled.blackboardHandleType != nil && bound.blackboardHandle == nil {
+			runtime.pinHandleType(compiled.blackboardHandleType)
+		}
 		if runtime.boundBridges == nil {
 			runtime.boundBridges = make(map[any]any, 4)
 		}
@@ -914,9 +923,25 @@ func (compiled *compiledLuaBridge[B, E]) bindToRuntime(runtime *LuaRuntime) *bou
 	return bound
 }
 
-func (compiled *compiledLuaBridge[B, E]) newBoundBridge(pinVM *luascript.VM) *boundLuaBridge[B, E] {
+func (compiled *compiledLuaBridge[B, E]) newBoundBridge(instance *luascript.VM, pinVM *luascript.VM) *boundLuaBridge[B, E] {
 	bridge := compiled.bridge
 	bound := &boundLuaBridge[B, E]{}
+	bound.invocation.bridge = bridge
+	bound.invocation.compiled = compiled
+	bound.invocation.bound = bound
+	bound.invocation.session.vm = instance
+	bound.invocation.session.stagedBlackboard = &bound.invocation.stagedData
+	if pinVM != nil {
+		if pinnedCtx, err := pinVM.NewPinnedHandle(compiled.contextHandleType); err == nil {
+			bound.contextHandle = pinnedCtx
+			bound.invocation.callArgs[0] = pinnedCtx.Value()
+		}
+		if compiled.blackboardHandleType != nil {
+			if pinnedBB, err := pinVM.NewPinnedHandle(compiled.blackboardHandleType); err == nil {
+				bound.blackboardHandle = pinnedBB
+			}
+		}
+	}
 
 	activeInvocation := func(functionName string) (*luaInvocation[B, E], error) {
 		invocation := bound.active
@@ -1189,6 +1214,7 @@ type luaInvocation[B, E any] struct {
 	treeReplaced      bool
 	sharedInitialized bool
 	stateInitialized  bool
+	callArgs1IsEmpty  bool
 	callArgs          [2]luascript.Value
 	resultBuffer      [2]luascript.Value
 	singleResult      [1]luascript.Value
@@ -1248,24 +1274,30 @@ func (invocation *luaInvocation[B, E]) clearBlackboardCache() {
 
 func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]) {
 	boundBridge.active = nil
-	invocation.bridge = nil
-	invocation.compiled = nil
-	invocation.bound = nil
+	if boundBridge.contextHandle != nil {
+		boundBridge.contextHandle.Clear()
+	}
+	if boundBridge.blackboardHandle != nil {
+		boundBridge.blackboardHandle.Clear()
+	}
 	invocation.node = nil
 	invocation.blackboard = nil
 	var zeroData B
 	invocation.stagedData = zeroData
 	var zeroEnv E
-	invocation.session.vm = nil
-	invocation.session.stagedBlackboard = nil
 	invocation.session.env = zeroEnv
-	invocation.session.tickNumber = 0
-	invocation.session.blackboardDirty = false
-	invocation.session.customData = nil
-	invocation.session.intents.reset()
-	if len(invocation.session.cachedGroups) > 0 {
+	if invocation.session.blackboardDirty {
+		invocation.session.blackboardDirty = false
+	}
+	if invocation.session.customData != nil {
+		invocation.session.customData = nil
+	}
+	if len(invocation.session.intents.entries) > 0 {
+		invocation.session.intents.reset()
+	}
+	if invocation.session.cachedGroupsDirty {
 		clear(invocation.session.cachedGroups)
-		invocation.session.cachedGroups = invocation.session.cachedGroups[:0]
+		invocation.session.cachedGroupsDirty = false
 	}
 	if len(invocation.contextCache) > 0 {
 		clear(invocation.contextCache)
@@ -1273,7 +1305,9 @@ func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]
 	if len(invocation.blackboardCache) > 0 {
 		clear(invocation.blackboardCache)
 	}
-	invocation.blackboardHandle = luascript.Value{}
+	if !invocation.blackboardHandle.IsNil() {
+		invocation.blackboardHandle = luascript.Value{}
+	}
 	if invocation.sharedInitialized {
 		invocation.stagedShared.resetRefs()
 		invocation.sharedInitialized = false
@@ -1282,15 +1316,31 @@ func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]
 		invocation.stagedState.resetRefs()
 		invocation.stateInitialized = false
 	}
-	invocation.treeReplaced = false
-	invocation.callArgs = [2]luascript.Value{}
-	invocation.resultBuffer = [2]luascript.Value{}
-	invocation.singleResult = [1]luascript.Value{}
-	invocation.hostCall = HostCall{}
-	invocation.hostCalls = 0
-	invocation.maxHostCalls = 0
-	invocation.fatalFaultReason = ""
-	invocation.fatalFaultDetail = ""
+	if boundBridge.contextHandle == nil {
+		invocation.callArgs[0] = luascript.Value{}
+	}
+	if !invocation.callArgs1IsEmpty {
+		invocation.callArgs[1] = luascript.Value{}
+	}
+	if !invocation.resultBuffer[0].IsNil() {
+		invocation.resultBuffer[0] = luascript.Value{}
+	}
+	if !invocation.resultBuffer[1].IsNil() {
+		invocation.resultBuffer[1] = luascript.Value{}
+	}
+	if !invocation.singleResult[0].IsNil() {
+		invocation.singleResult[0] = luascript.Value{}
+	}
+	if invocation.hostCall.raw != nil {
+		invocation.hostCall = HostCall{}
+	}
+	if invocation.hostCalls != 0 {
+		invocation.hostCalls = 0
+	}
+	if invocation.fatalFaultReason != "" {
+		invocation.fatalFaultReason = ""
+		invocation.fatalFaultDetail = ""
+	}
 }
 
 func (invocation *luaInvocation[B, E]) accountHostCall(call *luascript.HostCall) error {
@@ -1311,6 +1361,9 @@ func (invocation *luaInvocation[B, E]) accountHostCall(call *luascript.HostCall)
 func (invocation *luaInvocation[B, E]) blackboardValue() luascript.Value {
 	if !invocation.compiled.hasBlackboardHandle {
 		return invocation.bound.staticBlackboard
+	}
+	if invocation.bound.blackboardHandle != nil && invocation.bound.blackboardHandle.Active() {
+		return invocation.bound.blackboardHandle.Value()
 	}
 	if !invocation.blackboardHandle.IsNil() {
 		return invocation.blackboardHandle
@@ -1504,18 +1557,13 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	boundBridge *boundLuaBridge[B, E],
 	tick *Tick[B, E],
 	maxHostCalls int,
-	argsValue luascript.Value,
+	trackUsage bool,
 ) (Status, luascript.Usage, LuaFaultReason, string) {
 	instance := runtime.vm
 	compiledBridge := node.leaf.compiledBridge
 	bridge := node.leaf.bridge
 	blackboard := tick.Blackboard
-
-	invocation, ok := runtime.cachedInvocation.(*luaInvocation[B, E])
-	if !ok || invocation == nil {
-		invocation = &luaInvocation[B, E]{}
-		runtime.cachedInvocation = invocation
-	}
+	invocation := &boundBridge.invocation
 
 	var customCommit func(destination *B)
 	if bridge.hostSchema.customStager {
@@ -1530,28 +1578,16 @@ func (node *luaLeafNode[B, E]) executeInVM(
 		invocation.stagedData = blackboard.Data
 	}
 
-	invocation.bridge = bridge
-	invocation.compiled = compiledBridge
-	invocation.bound = boundBridge
-	invocation.session.vm = instance
-	invocation.session.stagedBlackboard = &invocation.stagedData
 	invocation.session.env = tick.Env
 	invocation.session.tickNumber = tick.Number
-	invocation.session.blackboardDirty = false
-	invocation.session.customData = nil
-	invocation.session.intents.reset()
-	if bridge.nextGroupSlot > 0 {
+	if bridge.nextGroupSlot > len(invocation.session.cachedGroups) {
 		if cap(invocation.session.cachedGroups) < bridge.nextGroupSlot {
 			invocation.session.cachedGroups = make([]any, bridge.nextGroupSlot)
 		} else {
 			invocation.session.cachedGroups = invocation.session.cachedGroups[:bridge.nextGroupSlot]
 		}
 	}
-	invocation.blackboardHandle = luascript.Value{}
-	invocation.hostCalls = 0
 	invocation.maxHostCalls = maxHostCalls
-	invocation.fatalFaultReason = ""
-	invocation.fatalFaultDetail = ""
 
 	if bridge.sessionHooks.OnBegin != nil {
 		bridge.sessionHooks.OnBegin(&invocation.session)
@@ -1564,20 +1600,43 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	invocation.node = node
 	invocation.blackboard = blackboard
 	invocation.treeReplaced = treeReplaced
-	invocation.sharedInitialized = false
-	invocation.stateInitialized = false
 
 	boundBridge.active = invocation
 	defer invocation.cleanup(boundBridge)
 
-	invocation.callArgs[0] = instance.NewHandle(compiledBridge.contextHandleType, invocation)
-	invocation.callArgs[1] = argsValue
+	if boundBridge.contextHandle != nil {
+		if boundBridge.contextHandle.Rebind(invocation) != nil {
+			boundBridge.contextHandle = nil
+			invocation.callArgs[0] = instance.NewHandle(compiledBridge.contextHandleType, invocation)
+		}
+	} else {
+		invocation.callArgs[0] = instance.NewHandle(compiledBridge.contextHandleType, invocation)
+	}
+	if boundBridge.blackboardHandle != nil {
+		_ = boundBridge.blackboardHandle.Rebind(invocation)
+	}
 
-	result, callErr := instance.Call(
-		node.leaf.chunk,
-		luascript.CallOptions{ResultBuffer: invocation.resultBuffer[:0]},
-		invocation.callArgs[:]...,
+	var (
+		returned luascript.Value
+		usage    luascript.Usage
+		callErr  error
 	)
+	if trackUsage {
+		var result luascript.EvalResult
+		result, callErr = instance.Call(
+			node.leaf.chunk,
+			luascript.CallOptions{ResultBuffer: invocation.resultBuffer[:0]},
+			invocation.callArgs[:]...,
+		)
+		usage = result.Usage
+		returned = result.First()
+	} else {
+		returned, callErr = instance.Call1(
+			node.leaf.chunk,
+			luascript.CallOptions{},
+			invocation.callArgs[:]...,
+		)
+	}
 	if callErr != nil {
 		if bridge.sessionHooks.OnRollback != nil {
 			bridge.sessionHooks.OnRollback(&invocation.session)
@@ -1588,16 +1647,15 @@ func (node *luaLeafNode[B, E]) executeInVM(
 			reason = invocation.fatalFaultReason
 			detail = invocation.fatalFaultDetail
 		}
-		return Failure, result.Usage, reason, detail
+		return Failure, usage, reason, detail
 	}
 	if invocation.fatalFaultReason != "" {
 		if bridge.sessionHooks.OnRollback != nil {
 			bridge.sessionHooks.OnRollback(&invocation.session)
 		}
-		return Failure, result.Usage, invocation.fatalFaultReason, invocation.fatalFaultDetail
+		return Failure, usage, invocation.fatalFaultReason, invocation.fatalFaultDetail
 	}
 
-	returned := result.First()
 	statusText, isString := returned.AsString()
 	if !isString {
 		if bridge.sessionHooks.OnRollback != nil {
@@ -1607,7 +1665,7 @@ func (node *luaLeafNode[B, E]) executeInVM(
 		if unsupportedType, isUnsupported := returned.UnsupportedType(); isUnsupported && unsupportedType != "" {
 			gotKind = unsupportedType
 		}
-		return Failure, result.Usage, LuaFaultInvalidStatus, fmt.Sprintf("expected status string, got %s", gotKind)
+		return Failure, usage, LuaFaultInvalidStatus, fmt.Sprintf("expected status string, got %s", gotKind)
 	}
 
 	status, validStatus := ParseStatus(statusText)
@@ -1615,7 +1673,7 @@ func (node *luaLeafNode[B, E]) executeInVM(
 		if bridge.sessionHooks.OnRollback != nil {
 			bridge.sessionHooks.OnRollback(&invocation.session)
 		}
-		return Failure, result.Usage, LuaFaultInvalidStatus, fmt.Sprintf("invalid status %q", statusText)
+		return Failure, usage, LuaFaultInvalidStatus, fmt.Sprintf("invalid status %q", statusText)
 	}
 
 	if invocation.session.blackboardDirty {
@@ -1628,34 +1686,33 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	if treeReplaced {
 		blackboard.shared = nil
 		blackboard.nodeState = nil
-	}
-	hasSharedSchema := node.treeSharedSchema != nil && len(node.treeSharedSchema.orderedKeys) > 0
-	if treeReplaced ||
-		(invocation.sharedInitialized && invocation.stagedShared.dirty) ||
-		(hasSharedSchema && (blackboard.shared == nil || blackboard.shared.schema != node.treeSharedSchema || blackboard.shared.treeIdentity != node.source)) {
+		blackboard.shared = invocation.sharedScope().commit()
+	} else if (invocation.sharedInitialized && invocation.stagedShared.dirty) ||
+		(node.hasSharedSchema && (blackboard.shared == nil || blackboard.shared.schema != node.treeSharedSchema || blackboard.shared.treeIdentity != node.source)) {
 		blackboard.shared = invocation.sharedScope().commit()
 	}
-	hasStateSchema := node.leaf.stateSchema != nil && len(node.leaf.stateSchema.orderedKeys) > 0
-	var committedNodeState *MemoryScope
-	if !treeReplaced && blackboard.nodeState != nil {
-		committedNodeState = blackboard.nodeState[node.nodePath]
-	}
-	if (invocation.stateInitialized && invocation.stagedState.dirty) ||
-		(hasStateSchema && committedNodeState == nil) ||
-		(committedNodeState != nil && (committedNodeState.schema != node.leaf.stateSchema || committedNodeState.treeIdentity != node.source)) {
-		if blackboard.nodeState == nil {
-			blackboard.nodeState = make(map[string]*MemoryScope)
+	if invocation.stateInitialized || node.hasStateSchema || blackboard.nodeState != nil {
+		var committedNodeState *MemoryScope
+		if !treeReplaced && blackboard.nodeState != nil {
+			committedNodeState = blackboard.nodeState[node.nodePath]
 		}
-		blackboard.nodeState[node.nodePath] = invocation.stateScope().commit()
+		if (invocation.stateInitialized && invocation.stagedState.dirty) ||
+			(node.hasStateSchema && committedNodeState == nil) ||
+			(committedNodeState != nil && (committedNodeState.schema != node.leaf.stateSchema || committedNodeState.treeIdentity != node.source)) {
+			if blackboard.nodeState == nil {
+				blackboard.nodeState = make(map[string]*MemoryScope)
+			}
+			blackboard.nodeState[node.nodePath] = invocation.stateScope().commit()
+		}
 	}
 
-	if status == Running || status == Success {
+	if len(invocation.session.intents.entries) > 0 && (status == Running || status == Success) {
 		invocation.session.commitIntents()
 	}
 	if bridge.sessionHooks.OnCommit != nil {
 		bridge.sessionHooks.OnCommit(&invocation.session, status)
 	}
-	return status, result.Usage, "", ""
+	return status, usage, "", ""
 }
 
 func (bridge *LuaBridge[B, E]) decodeDeclaredLuaMemoryValue(

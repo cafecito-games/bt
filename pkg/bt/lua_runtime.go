@@ -197,7 +197,6 @@ type LuaRuntime struct {
 	boundBridges           map[any]any
 	lastBoundKey           any
 	lastBoundValue         any
-	cachedInvocation       any
 	currentTick            int64
 	tickInitialized        bool
 	tickExecutionUnitsUsed uint64
@@ -353,6 +352,8 @@ func (value luaParamValue) render() string {
 type luaLeafNode[B, E any] struct {
 	leaf             *compiledLuaLeaf[B, E]
 	treeSharedSchema *compiledMemorySchema
+	hasSharedSchema  bool
+	hasStateSchema   bool
 	source           string
 	nodePath         string
 	label            string
@@ -448,6 +449,10 @@ func (runtime *LuaRuntime) pinEmptyArgs() luascript.Value {
 	if !runtime.pinnedEmptyArgs.IsNil() {
 		return runtime.pinnedEmptyArgs
 	}
+	return runtime.pinEmptyArgsSlow()
+}
+
+func (runtime *LuaRuntime) pinEmptyArgsSlow() luascript.Value {
 	pinned, err := runtime.vm.Pin(emptyLuaArgsValue)
 	if err != nil {
 		return emptyLuaArgsValue
@@ -457,14 +462,18 @@ func (runtime *LuaRuntime) pinEmptyArgs() luascript.Value {
 }
 
 func (runtime *LuaRuntime) pinValue(value luascript.Value) luascript.Value {
+	if !runtime.lastPinnedValue.IsNil() && runtime.lastPinnedKey == value {
+		return runtime.lastPinnedValue
+	}
+	return runtime.pinValueSlow(value)
+}
+
+func (runtime *LuaRuntime) pinValueSlow(value luascript.Value) luascript.Value {
 	if value.IsNil() {
 		return value
 	}
 	if value == emptyLuaArgsValue {
 		return runtime.pinEmptyArgs()
-	}
-	if !runtime.lastPinnedValue.IsNil() && runtime.lastPinnedKey == value {
-		return runtime.lastPinnedValue
 	}
 	if pinned, exists := runtime.pinnedValues[value]; exists {
 		runtime.lastPinnedKey = value
@@ -514,19 +523,24 @@ func (node *luaLeafNode[B, E]) tickWithFallbackVM(tick *Tick[B, E]) Status {
 	defer fallbackLuaRuntimePool.Put(runtime)
 
 	limits := DefaultLuaLimits()
-	compiledBridge := node.leaf.compiledBridge
-	boundBridge := compiledBridge.bindToRuntime(runtime)
-	var argsValue luascript.Value
+	boundBridge := node.leaf.compiledBridge.bindToRuntime(runtime)
 	if len(node.paramKeys) == 0 {
-		argsValue = runtime.pinEmptyArgs()
+		if !boundBridge.invocation.callArgs1IsEmpty {
+			boundBridge.invocation.callArgs[1] = runtime.pinEmptyArgs()
+			boundBridge.invocation.callArgs1IsEmpty = !runtime.pinnedEmptyArgs.IsNil()
+		}
 	} else {
-		argsValue = runtime.pinValue(node.argsValue)
+		boundBridge.invocation.callArgs[1] = runtime.pinValue(node.argsValue)
+		boundBridge.invocation.callArgs1IsEmpty = false
 	}
 	if err := runtime.vm.Reset(luascript.Limits{
 		MaxSourceBytes:    limits.MaxSourceBytes,
 		MaxExecutionUnits: limits.MaxExecutionUnitsPerCall,
 		MaxMemoryBytes:    limits.MaxMemoryBytesPerCall,
 	}); err != nil {
+		if !boundBridge.invocation.callArgs1IsEmpty {
+			boundBridge.invocation.callArgs[1] = luascript.Value{}
+		}
 		return Failure
 	}
 	status, _, _, _ := node.executeInVM(
@@ -534,7 +548,7 @@ func (node *luaLeafNode[B, E]) tickWithFallbackVM(tick *Tick[B, E]) Status {
 		boundBridge,
 		tick,
 		limits.MaxHostCallsPerCall,
-		argsValue,
+		false,
 	)
 	return status
 }
@@ -544,16 +558,8 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		runtime.BeginTick(tick.Number)
 	}
 
-	remainingExec := uint64(0)
-	if runtime.tickExecutionUnitsUsed < runtime.limits.TickExecutionUnitBudget {
-		remainingExec = runtime.limits.TickExecutionUnitBudget - runtime.tickExecutionUnitsUsed
-	}
-	remainingMemory := uint64(0)
-	if runtime.tickMemoryBytesUsed < runtime.limits.TickMemoryByteBudget {
-		remainingMemory = runtime.limits.TickMemoryByteBudget - runtime.tickMemoryBytesUsed
-	}
-
-	if remainingExec == 0 || remainingMemory == 0 {
+	if runtime.tickExecutionUnitsUsed >= runtime.limits.TickExecutionUnitBudget ||
+		runtime.tickMemoryBytesUsed >= runtime.limits.TickMemoryByteBudget {
 		runtime.metrics.TotalCalls++
 		runtime.metrics.FailureCalls++
 		runtime.recordFault(LuaFault{
@@ -568,21 +574,31 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		return Failure
 	}
 
-	cappedByTickExec := remainingExec < runtime.limits.MaxExecutionUnitsPerCall
-	effectiveExec := min(runtime.limits.MaxExecutionUnitsPerCall, remainingExec)
+	remainingExec := runtime.limits.TickExecutionUnitBudget - runtime.tickExecutionUnitsUsed
+	effectiveExec := runtime.limits.MaxExecutionUnitsPerCall
+	cappedByTickExec := remainingExec < effectiveExec
+	if cappedByTickExec {
+		effectiveExec = remainingExec
+	}
 
-	cappedByTickMemory := remainingMemory < runtime.limits.MaxMemoryBytesPerCall
-	effectiveMemory := min(runtime.limits.MaxMemoryBytesPerCall, remainingMemory)
+	remainingMemory := runtime.limits.TickMemoryByteBudget - runtime.tickMemoryBytesUsed
+	effectiveMemory := runtime.limits.MaxMemoryBytesPerCall
+	cappedByTickMemory := remainingMemory < effectiveMemory
+	if cappedByTickMemory {
+		effectiveMemory = remainingMemory
+	}
 
-	// Pin immutable bridge tables and handle metatables on this VM before Reset
+	// Pin immutable bridge tables and handle slots on this VM before Reset
 	// applies per-call limits so subsequent ticks reuse the pinned structures.
-	compiledBridge := node.leaf.compiledBridge
-	boundBridge := compiledBridge.bindToRuntime(runtime)
-	var argsValue luascript.Value
+	boundBridge := node.leaf.compiledBridge.bindToRuntime(runtime)
 	if len(node.paramKeys) == 0 {
-		argsValue = runtime.pinEmptyArgs()
+		if !boundBridge.invocation.callArgs1IsEmpty {
+			boundBridge.invocation.callArgs[1] = runtime.pinEmptyArgs()
+			boundBridge.invocation.callArgs1IsEmpty = !runtime.pinnedEmptyArgs.IsNil()
+		}
 	} else {
-		argsValue = runtime.pinValue(node.argsValue)
+		boundBridge.invocation.callArgs[1] = runtime.pinValue(node.argsValue)
+		boundBridge.invocation.callArgs1IsEmpty = false
 	}
 
 	if err := runtime.vm.Reset(luascript.Limits{
@@ -590,6 +606,9 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		MaxExecutionUnits: effectiveExec,
 		MaxMemoryBytes:    effectiveMemory,
 	}); err != nil {
+		if !boundBridge.invocation.callArgs1IsEmpty {
+			boundBridge.invocation.callArgs[1] = luascript.Value{}
+		}
 		runtime.metrics.TotalCalls++
 		runtime.metrics.FailureCalls++
 		runtime.recordFault(LuaFault{
@@ -609,7 +628,7 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		boundBridge,
 		tick,
 		runtime.limits.MaxHostCallsPerCall,
-		argsValue,
+		true,
 	)
 
 	runtime.metrics.TotalCalls++

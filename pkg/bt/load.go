@@ -907,6 +907,8 @@ func (compiled *compiledNode[B, E, P]) buildLuaLeafNode(
 	return &luaLeafNode[B, E]{
 		leaf:             compiled.luaLeaf,
 		treeSharedSchema: treeSharedSchema,
+		hasSharedSchema:  treeSharedSchema != nil && len(treeSharedSchema.orderedKeys) > 0,
+		hasStateSchema:   compiled.luaLeaf.stateSchema != nil && len(compiled.luaLeaf.stateSchema.orderedKeys) > 0,
 		source:           compiled.source,
 		nodePath:         compiled.nodePath,
 		label:            compiled.label,
