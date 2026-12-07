@@ -798,3 +798,121 @@ end`)
 		assert.Zero(t, world.RetreatSteps)
 	})
 }
+
+// TestActionWithBlackboardWriterHonorsCommitSemantics verifies an action taking
+// both bt.Intents and bt.BlackboardWriter across all commit outcomes:
+//   - Running and Success commit both blackboard updates and staged intents.
+//   - Failure commits blackboard updates and discards staged intents.
+//   - A fault rolls both back.
+func TestActionWithBlackboardWriterHonorsCommitSemantics(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	leaves := []bt.LuaLeafDescriptor{
+		{
+			Type:       "lua:rally-success",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`return function(ctx)
+	ctx.rally_squad("captain")
+	if ctx.blackboard.leader_ref ~= "captain" then
+		error("blackboard cache was not invalidated after action")
+	end
+	return "success"
+end
+`),
+		},
+		{
+			Type:       "lua:rally-running",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tctx.rally_squad(\"captain\")\n\treturn \"running\"\nend\n"),
+		},
+		{
+			Type:       "lua:rally-failure",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tctx.rally_squad(\"captain\")\n\treturn \"failure\"\nend\n"),
+		},
+		{
+			Type:       "lua:rally-fault",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte("return function(ctx)\n\tctx.rally_squad(\"captain\")\n\terror(\"boom\")\nend\n"),
+		},
+	}
+	documents := map[string][]byte{}
+	for _, leaf := range leaves {
+		name := strings.TrimPrefix(leaf.Type, "lua:")
+		documents[name+".json"] = []byte(`{"schema_version":1,"name":"` + name +
+			`","root":{"type":"` + leaf.Type + `"}}`)
+	}
+
+	treeSet, err := registry.CompileTreeSet(documents, bt.CompileOptions{LuaLeaves: leaves})
+	require.NoError(t, err)
+
+	cases := []struct {
+		tree            string
+		expectedStatus  bt.Status
+		expectedAlerts  int32
+		expectedLeader  string
+		expectedActions []string
+		expectFault     bool
+	}{
+		{
+			tree:            "rally-success",
+			expectedStatus:  bt.Success,
+			expectedAlerts:  3,
+			expectedLeader:  "captain",
+			expectedActions: []string{"rally:captain"},
+		},
+		{
+			tree:            "rally-running",
+			expectedStatus:  bt.Running,
+			expectedAlerts:  3,
+			expectedLeader:  "captain",
+			expectedActions: []string{"rally:captain"},
+		},
+		{
+			tree:            "rally-failure",
+			expectedStatus:  bt.Failure,
+			expectedAlerts:  3,
+			expectedLeader:  "captain",
+			expectedActions: nil,
+		},
+		{
+			tree:            "rally-fault",
+			expectedStatus:  bt.Failure,
+			expectedAlerts:  2,
+			expectedLeader:  "initial",
+			expectedActions: nil,
+			expectFault:     true,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.tree, func(t *testing.T) {
+			t.Parallel()
+			runtime, runtimeErr := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+			require.NoError(t, runtimeErr)
+			runtime.BeginTick(1)
+			world := &codegen.World{}
+			blackboard := &bt.Blackboard[codegen.Squad]{
+				Data: codegen.Squad{Alerts: 2, LeaderRef: "initial"},
+			}
+			status := treeSet.MustBuild(testCase.tree, bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+				Number:     1,
+				Blackboard: blackboard,
+				Env:        world,
+				Lua:        runtime,
+			})
+			assert.Equal(t, testCase.expectedStatus, status)
+			assert.Equal(t, testCase.expectedAlerts, blackboard.Data.Alerts)
+			assert.Equal(t, testCase.expectedLeader, blackboard.Data.LeaderRef)
+			assert.Equal(t, testCase.expectedActions, world.Actions)
+			if testCase.expectFault {
+				require.Len(t, runtime.Faults(), 1)
+			} else {
+				assert.Empty(t, runtime.Faults())
+			}
+		})
+	}
+}

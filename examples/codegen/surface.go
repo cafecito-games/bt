@@ -349,6 +349,21 @@ func (a *Actions) Boost(stage bt.Intents[*World], stat Stat) bool {
 	return true
 }
 
+// RallySquad records leadership and an alert on the host blackboard while
+// staging a rally action against the world.
+//
+// leader: entity reference the squad rallies to.
+func (a *Actions) RallySquad(stage bt.Intents[*World], board bt.BlackboardWriter[Squad], leader string) bool {
+	board.Update(func(squad *Squad) {
+		squad.Alerts++
+		squad.LeaderRef = leader
+	})
+	stage.Do(func(world *World) {
+		world.Actions = append(world.Actions, "rally:"+leader)
+	})
+	return true
+}
+
 // NewSquadFields resolves the blackboard field group for one leaf invocation.
 func NewSquadFields(session *bt.LuaSession[Squad, *World]) *SquadFields {
 	return &SquadFields{squad: session.Blackboard()}

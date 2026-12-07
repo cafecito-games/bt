@@ -15,7 +15,9 @@ type (
 	// QueryGroup exposes methods as charged, read-only ctx.<name>(...) calls.
 	QueryGroup struct{}
 	// ActionGroup exposes methods as charged, mutating ctx.<name>(...) calls.
-	// Every method must stage its mutation through a bt.Intents parameter.
+	// Every method must stage its mutation through a bt.Intents parameter, and
+	// may also take a bt.BlackboardWriter parameter to update the host
+	// blackboard.
 	ActionGroup struct{}
 	// BlackboardFieldGroup exposes zero-argument methods as host blackboard
 	// values under ctx.blackboard.<name>.

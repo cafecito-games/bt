@@ -96,8 +96,11 @@ func CallBudget(call *HostCall) Budget {
 // Mutating a *B held some other way leaves the engine unaware, and the change
 // is silently dropped.
 //
-// A generated blackboard method receives one as a parameter, and taking one is
-// what registers the method as mutating. The zero value does nothing.
+// A generated blackboard method or action receives one as a parameter. On a
+// blackboard method, taking one is what registers the method as mutating. On an
+// action that also stages through bt.Intents, blackboard updates commit on
+// Running, Success, and Failure while staged intents commit only on Running or
+// Success; a fault rolls both back. The zero value does nothing.
 type BlackboardWriter[B any] struct {
 	blackboard *B
 	markDirty  func()
@@ -124,7 +127,8 @@ func (writer BlackboardWriter[B]) Update(apply func(blackboard *B)) {
 }
 
 // SessionBlackboardWriter returns the blackboard handle for session. Generated
-// blackboard registration passes the result to each mutating method.
+// registration passes the result to each blackboard method or action that takes
+// a BlackboardWriter.
 func SessionBlackboardWriter[B, E any](session *LuaSession[B, E]) BlackboardWriter[B] {
 	if session == nil {
 		return BlackboardWriter[B]{}

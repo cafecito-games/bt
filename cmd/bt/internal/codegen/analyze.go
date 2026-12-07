@@ -24,7 +24,8 @@ const markerPackagePath = "github.com/cafecito-games/bt/pkg/bt"
 const budgetTypeName = "Budget"
 
 // blackboardWriterTypeName is the handle that reads and updates the host
-// blackboard, and that marks a blackboard method as mutating.
+// blackboard, marking a blackboard method as mutating and pinning the group's
+// blackboard type.
 const blackboardWriterTypeName = "BlackboardWriter"
 
 // handleTypeName wraps a record parameter Lua must pass back as a host-made
@@ -359,7 +360,7 @@ func (a *analyzer) handleTypeArgument(parameter types.Type, handleName string) (
 }
 
 // injectionFor reports the handle the generator supplies for a parameter, and
-// the environment type when that handle is bt.Intents.
+// its type argument when that handle is bt.Intents or bt.BlackboardWriter.
 func (a *analyzer) injectionFor(parameter types.Type) (Injection, types.Type) {
 	if envType, isIntents := a.intentsEnvType(parameter); isIntents {
 		return InjectIntents, envType
@@ -583,10 +584,10 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 				)
 			}
 			if injection == InjectBlackboard {
-				if kind != KindBlackboardMethod {
+				if kind != KindBlackboardMethod && kind != KindAction {
 					return nil, fmt.Errorf(
-						"bt codegen: %s %s takes bt.BlackboardWriter, but only a blackboard method may "+
-							"write the host blackboard; move it to a BlackboardMethodGroup",
+						"bt codegen: %s %s takes bt.BlackboardWriter, but only a blackboard method or action may "+
+							"write the host blackboard; move it to a BlackboardMethodGroup or ActionGroup",
 						kind, docKey,
 					)
 				}
