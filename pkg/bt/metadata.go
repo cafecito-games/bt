@@ -105,6 +105,10 @@ type MemoryValueTypeDoc struct {
 	Type                MemoryValueType `json:"type"`
 	AllowsStaticDefault bool            `json:"allows_static_default"`
 	Description         string          `json:"description"`
+	// LuaType is the Lua type a host-registered type's values present as, from
+	// its codec's LuaTypeNamer. It is absent for the built-in types, whose Lua
+	// types the renderer already knows, and for a codec that does not name one.
+	LuaType string `json:"lua_type,omitempty"`
 }
 
 // LuaCommitSemanticsDoc describes how staged state and intents commit or roll back.
@@ -236,11 +240,15 @@ func (registry *Registry[B, E, P]) LuaLeafAPIMetadata() (LuaLeafAPISpec, error) 
 	}
 	for _, customType := range bridge.orderedCustomMemoryTypes() {
 		codec := bridge.customMemoryTypes[customType]
-		memoryTypes = append(memoryTypes, MemoryValueTypeDoc{
+		doc := MemoryValueTypeDoc{
 			Type:                codec.Type(),
 			AllowsStaticDefault: codec.AllowsStaticDefault(),
 			Description:         codec.Description(),
-		})
+		}
+		if namer, names := codec.(LuaTypeNamer); names {
+			doc.LuaType = namer.LuaType()
+		}
+		memoryTypes = append(memoryTypes, doc)
 	}
 
 	contextFields := []LuaFieldDoc{

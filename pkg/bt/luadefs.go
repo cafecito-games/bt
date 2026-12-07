@@ -74,6 +74,13 @@ func RenderLuaDefinitions(spec LuaLeafAPISpec, options LuaDefinitionsOptions) ([
 		enums:       make(map[string]bool, len(spec.ParameterEnums)),
 		enumClasses: make(map[string]string, len(spec.ParameterEnums)),
 		classPaths:  make(map[string]string),
+		memoryTypes: make(map[string]string, len(spec.MemoryValueTypes)),
+	}
+	for _, memoryType := range spec.MemoryValueTypes {
+		if memoryType.Type.IsBuiltin() {
+			continue
+		}
+		projector.memoryTypes[string(memoryType.Type)] = memoryType.LuaType
 	}
 	for _, enum := range spec.ParameterEnums {
 		projector.enums[enum.Name] = true
@@ -161,6 +168,11 @@ type luaDefinitionsProjector struct {
 	// enumClasses maps each enum's rendered alias name back to the enum, so a
 	// record that would shadow one is refused rather than silently emitted.
 	enumClasses map[string]string
+	// memoryTypes maps each host-registered memory type's wire name to the Lua
+	// type its codec named, or to the empty string when the codec named none.
+	// The built-in types are absent: the renderer already knows their Lua
+	// types, and a host cannot redefine them.
+	memoryTypes map[string]string
 	// byParent preserves declaration order within each parent path.
 	byParent map[string][]luaDefinitionsMethod
 	// names answers whether a parent path declares a method of a given name.
@@ -454,6 +466,17 @@ func (projector *luaDefinitionsProjector) typeExpression(
 			continue
 		case projector.enums[part]:
 			part = projector.className(part)
+		default:
+			if luaType, registered := projector.memoryTypes[part]; registered {
+				if luaType == "" {
+					// The codec named no Lua type, so nothing here can name
+					// one either. A union with an unresolvable member would
+					// not type-check at all, and any does, at the cost of
+					// checking the members the renderer does know.
+					return "any", nullable
+				}
+				part = luaType
+			}
 		}
 		members = append(members, part)
 	}

@@ -128,6 +128,20 @@ type MemoryTypeCodec[B, E any] interface {
 	FromLua(session *LuaSession[B, E], value luascript.Value) (MemoryValue, bool)
 }
 
+// LuaTypeNamer is implemented by a MemoryTypeCodec that knows the Lua type its
+// values present as, such as "string" for an opaque reference the host encodes
+// as text.
+//
+// A codec's Type() is a wire name in the same namespace as the built-in memory
+// types, not a Lua type, so generated definitions cannot name it. A codec that
+// implements this interface keeps the whole memory accessor union precise; a
+// codec that does not renders the union as any, which an editor accepts
+// without checking what is passed.
+type LuaTypeNamer interface {
+	// LuaType returns the Lua type expression the codec's values present as.
+	LuaType() string
+}
+
 // memoryTypeSpec is the type-erased compile-time view of a custom MemoryTypeCodec
 // used by memory schema validation without tying schemas to generic parameters.
 type memoryTypeSpec struct {
