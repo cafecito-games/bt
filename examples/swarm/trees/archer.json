@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "name": "archer",
+  "comment": "Carries the record-handle and staged-intent Lua leaf.",
+  "root": {
+    "type": "Selector",
+    "children": [
+      {
+        "type": "Sequence",
+        "label": "engage",
+        "children": [
+          {
+            "type": "ThreatAbove",
+            "label": "alarmed",
+            "bind": {
+              "level": "vigilance"
+            }
+          },
+          {
+            "type": "lua:volley",
+            "label": "volley",
+            "params": {
+              "range": 5
+            }
+          }
+        ]
+      },
+      {
+        "type": "HoldPosition",
+        "label": "hold"
+      }
+    ]
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "name": "guard",
+  "comment": "Native-only archetype: the baseline the Lua archetypes are measured against.",
+  "root": {
+    "type": "Selector",
+    "children": [
+      {
+        "type": "Sequence",
+        "label": "engage",
+        "children": [
+          {
+            "type": "ThreatAbove",
+            "label": "alarmed",
+            "bind": {
+              "level": "vigilance"
+            }
+          },
+          {
+            "type": "CountHostiles",
+            "label": "count"
+          },
+          {
+            "type": "HoldPosition",
+            "label": "brace"
+          }
+        ]
+      },
+      {
+        "type": "Sequence",
+        "label": "veteranSweep",
+        "include_when": "veteran",
+        "comment": "Recruits omit this branch entirely, so it costs them nothing to build or tick.",
+        "children": [
+          {
+            "type": "CountHostiles"
+          },
+          {
+            "type": "Succeeder",
+            "child": {
+              "type": "HoldPosition"
+            }
+          }
+        ]
+      },
+      {
+        "type": "Patrol",
+        "label": "patrol",
+        "bind": {
+          "length": "patrolLength"
+        }
+      }
+    ]
+  }
+}

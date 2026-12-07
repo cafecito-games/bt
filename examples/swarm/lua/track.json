@@ -1,0 +1,10 @@
+{
+  "type": "lua:track",
+  "api_version": 1,
+  "source_file": "track.lua",
+  "params": [{ "name": "sweep_at", "kind": "int32" }],
+  "state_keys": [
+    { "name": "seen", "type": "int32", "default": 0 },
+    { "name": "last_contact", "type": "string", "default": "" }
+  ]
+}

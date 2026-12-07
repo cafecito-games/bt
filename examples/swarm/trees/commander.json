@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "name": "commander",
+  "comment": "Carries tree-shared memory, including a host-defined stance value type.",
+  "shared_blackboard_keys": [
+    {
+      "name": "posture",
+      "type": "stance",
+      "default": "hold"
+    },
+    {
+      "name": "last_alert_tick",
+      "type": "int64",
+      "default": 0
+    }
+  ],
+  "root": {
+    "type": "Selector",
+    "children": [
+      {
+        "type": "Sequence",
+        "label": "command",
+        "children": [
+          {
+            "type": "ThreatAbove",
+            "label": "alarmed",
+            "bind": {
+              "level": "vigilance"
+            }
+          },
+          {
+            "type": "lua:rally",
+            "label": "rally"
+          }
+        ]
+      },
+      {
+        "type": "Succeeder",
+        "label": "watch",
+        "child": {
+          "type": "CountHostiles"
+        }
+      }
+    ]
+  }
+}
