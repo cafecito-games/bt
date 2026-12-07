@@ -136,7 +136,7 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 	}
 	// Checked after analysis: whether an error matters depends on what this run
 	// is about to declare.
-	if err := firstForeignError(pkg, ignorePath, pendingSymbols(analyzer.surface)); err != nil {
+	if err := firstForeignError(pkg, ignorePath, analyzer.surface); err != nil {
 		return nil, err
 	}
 	for path := range analyzer.imports {
@@ -155,7 +155,12 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 // rewritten. Errors elsewhere that report a symbol this run will define are the
 // bootstrap case: a host wires up RegisterQueries before the file declaring it
 // exists, and refusing that would make the first generation impossible.
-func firstForeignError(pkg *packages.Package, ignorePath string, pending map[string]bool) error {
+func firstForeignError(pkg *packages.Package, ignorePath string, surface *Surface) error {
+	pending := pendingSymbols(surface)
+	groupsByRegistrar := make(map[string]Group, len(surface.Groups))
+	for _, group := range surface.Groups {
+		groupsByRegistrar["Register"+group.GoName] = group
+	}
 	resolvedIgnore := ""
 	if ignorePath != "" {
 		if absolute, err := filepath.Abs(ignorePath); err == nil {
@@ -169,7 +174,10 @@ func firstForeignError(pkg *packages.Package, ignorePath string, pending map[str
 				continue
 			}
 		}
-		if staleGeneratedReference(packageError.Msg, pending) {
+		if name, isUndefined := undefinedSymbol(packageError.Msg); isUndefined && pending[name] {
+			continue
+		}
+		if resolvedIgnore != "" && staleResolverTransition(packageError.Msg, groupsByRegistrar) {
 			continue
 		}
 		return fmt.Errorf("bt codegen: package %s has errors: %v", pkg.Name, packageError)
@@ -177,23 +185,54 @@ func firstForeignError(pkg *packages.Package, ignorePath string, pending map[str
 	return nil
 }
 
-// staleGeneratedReference reports whether a type error refers to a symbol this
-// run is about to declare or rewrite, either because the generated file does
-// not exist yet or because its previous signature is now stale (for example,
-// when a group switches between pointer and value receivers).
-func staleGeneratedReference(message string, pending map[string]bool) bool {
-	if name, isUndefined := undefinedSymbol(message); isUndefined && pending[name] {
-		return true
-	}
+// staleResolverTransition reports whether a type error at a generated
+// Register<Group> call is solely due to the group switching between pointer and
+// value receivers while regenerating ignorePath. Any other call or argument
+// mismatch remains a foreign error.
+func staleResolverTransition(message string, groupsByRegistrar map[string]Group) bool {
 	if rest, found := strings.CutPrefix(message, "in call to "); found {
-		if name, _, hasComma := strings.Cut(rest, ","); hasComma && pending[name] {
-			return true
+		name, detail, hasComma := strings.Cut(rest, ", ")
+		group, known := groupsByRegistrar[name]
+		if !hasComma || !known {
+			return false
 		}
+		actual, expected, hasSplit := strings.Cut(detail, " does not match inferred type ")
+		if !hasSplit {
+			return false
+		}
+		newReturn, oldReturn := resolverReturnTransition(group)
+		return strings.HasPrefix(actual, "type func(") &&
+			strings.Contains(actual, ".LuaSession[") &&
+			strings.Contains(actual, ") "+newReturn+" of ") &&
+			strings.HasPrefix(expected, "func(") &&
+			strings.Contains(expected, ".LuaSession[") &&
+			strings.HasSuffix(expected, ") "+oldReturn)
 	}
-	if _, name, found := strings.Cut(message, " in argument to "); found && pending[name] {
-		return true
+	if prefix, name, found := strings.Cut(message, " value in argument to "); found {
+		group, known := groupsByRegistrar[name]
+		if !known {
+			return false
+		}
+		actual, expected, hasSplit := strings.Cut(prefix, ") as ")
+		if !hasSplit {
+			return false
+		}
+		newReturn, oldReturn := resolverReturnTransition(group)
+		return strings.Contains(actual, "(value of type func(") &&
+			strings.Contains(actual, ".LuaSession[") &&
+			strings.HasSuffix(actual, ") "+newReturn) &&
+			strings.HasPrefix(expected, "func(") &&
+			strings.Contains(expected, ".LuaSession[") &&
+			strings.HasSuffix(expected, ") "+oldReturn)
 	}
 	return false
+}
+
+func resolverReturnTransition(group Group) (newReturn, oldReturn string) {
+	if group.ValueReceiver {
+		return group.GoName, "*" + group.GoName
+	}
+	return "*" + group.GoName, group.GoName
 }
 
 // undefinedSymbol reads the name out of the compiler's undefined-identifier

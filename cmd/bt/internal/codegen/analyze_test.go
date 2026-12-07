@@ -426,3 +426,56 @@ func TestEmitPoolsHandlesCachesFieldDocsAndHandlesGroupReceivers(t *testing.T) {
 	assert.Contains(t, source, `bt.LuaRecordFields(value, "Filter", filterFields)`)
 	assert.NotContains(t, source, "filterFields()")
 }
+
+func TestStaleResolverTransitionMatchesOnlyPointerValueSwitch(t *testing.T) {
+	t.Parallel()
+
+	groups := map[string]Group{
+		"RegisterFields":  {GoName: "Fields", ValueReceiver: true},
+		"RegisterQueries": {GoName: "Queries", ValueReceiver: false},
+	}
+
+	// Valid pointer-to-value and value-to-pointer transitions (generic and non-generic).
+	assert.True(t, staleResolverTransition(
+		"in call to RegisterFields, type func(session *bt.LuaSession[Town, *World]) Fields of NewFields does not match inferred type func(*bt.LuaSession[Town, *World]) *Fields for func(*bt.LuaSession[B, E]) *Fields",
+		groups,
+	))
+	assert.True(t, staleResolverTransition(
+		"cannot use NewFields (value of type func(*bt.LuaSession[Town, *World]) Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+	assert.True(t, staleResolverTransition(
+		"in call to RegisterQueries, type func(*bt.LuaSession[Town, *World]) *Queries of NewQueries does not match inferred type func(*bt.LuaSession[Town, *World]) Queries for func(*bt.LuaSession[B, E]) Queries",
+		groups,
+	))
+	assert.True(t, staleResolverTransition(
+		"cannot use NewQueries (value of type func(*bt.LuaSession[Town, *World]) *Queries) as func(*bt.LuaSession[Town, *World]) Queries value in argument to RegisterQueries",
+		groups,
+	))
+
+	// Unrelated resolver errors must still fail closed.
+	assert.False(t, staleResolverTransition(
+		"cannot use NewQueries (value of type func(*bt.LuaSession[Town, *World]) int) as func(*bt.LuaSession[Town, *World]) *Queries value in argument to RegisterQueries",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use badResolver (value of type func() Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"in call to RegisterFields, type func(*bt.LuaSession[Town, *World]) int of NewFields does not match inferred type func(*bt.LuaSession[Town, *World]) *Fields for func(*bt.LuaSession[B, E]) *Fields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use 42 (untyped int constant) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+}
+
+func TestAnalyzeRejectsUnrelatedResolverErrorAtRegistrarCall(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/wrongresolver", "testdata/wrongresolver/surface_gen.go", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "RegisterQueries")
+}
