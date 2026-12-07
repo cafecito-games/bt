@@ -134,7 +134,7 @@ the Lua signature, and all must come before the parameters a leaf passes:
 | Handle | For | Available on |
 |---|---|---|
 | `bt.Intents[E]` | staging host mutations | actions (required) |
-| `bt.BlackboardWriter[B]` | updating the host blackboard | blackboard methods |
+| `bt.BlackboardWriter[B]` | updating the host blackboard | blackboard methods, actions |
 | `bt.Budget` | charging the leaf's quotas | queries, actions, blackboard methods |
 | `context.Context` | cancellation | queries, actions, blackboard methods |
 
@@ -181,8 +181,11 @@ func (m *SquadMethods) RaiseAlert(board bt.BlackboardWriter[Squad]) int32 {
 
 Worth knowing, because it differs from actions: a blackboard write is **not**
 an intent. Failure commits it and only a fault rolls it back, while a staged
-intent is discarded on failure too. `bt describe --json` prints the full
-`commit_semantics` table.
+intent is discarded on failure too. An action may take `bt.BlackboardWriter[B]`
+alongside `bt.Intents[E]` when a single call needs both; on `Running` or
+`Success` both commit, on `Failure` the blackboard write commits and the staged
+intent is discarded, and on a fault both roll back. `bt describe --json` prints
+the full `commit_semantics` table.
 
 A read-only blackboard group can hold `*B` from its resolver, as
 `SquadFields` does. A group that writes cannot, since that would leave a route
@@ -718,8 +721,8 @@ surface that disagrees with its own documentation.
 | One action group staging against two environments | A group serves one host environment |
 | A generated handle after a Lua parameter | The Lua signature would depend on where the handle sits |
 | `bt.Budget` or `context.Context` on a field | A field is resolved without a host call, so it has neither |
-| A blackboard group holding `*B` while writing it | It leaves a route that never marks the blackboard dirty |
-| `bt.BlackboardWriter` outside a blackboard method group | Only a blackboard method writes the host blackboard |
+| A group holding `*B` while writing it | It leaves a route that never marks the blackboard dirty |
+| `bt.BlackboardWriter` outside a blackboard method or action group | Only a blackboard method or action writes the host blackboard |
 | `bt.Handle` wrapping anything but a projected record | There is no handle for a scalar to arrive as |
 | A nested list of records in a table a leaf writes | Half-decoding it would drop entries without saying so |
 | `bt.Optional` wrapping a record | A record parameter is already absent when the table omits it |

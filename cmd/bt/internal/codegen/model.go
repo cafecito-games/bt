@@ -54,8 +54,9 @@ type Member struct {
 	// //bt:channel directive declares. Empty when the action declares none.
 	// Only an action may carry one, since a channel says the call stages.
 	Channel string
-	// Mutates is set when the method takes a bt.BlackboardWriter parameter,
-	// which registers a blackboard method as mutating.
+	// Mutates is set when a blackboard method or action takes a
+	// bt.BlackboardWriter parameter, pinning the group's blackboard type and
+	// registering a blackboard method as mutating.
 	Mutates bool
 }
 

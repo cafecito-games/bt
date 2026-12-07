@@ -313,3 +313,64 @@ func TestAnalyzeRejectsAChannelOnAnActionThatCannotStage(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not take a bt.Intents parameter")
 }
+
+func TestAnalyzeAllowsActionWithBlackboardWriter(t *testing.T) {
+	t.Parallel()
+
+	surface, err := Analyze("testdata/actionbb", "", true)
+	require.NoError(t, err)
+	require.Len(t, surface.Groups, 1)
+
+	group := surface.Groups[0]
+	assert.Equal(t, KindAction, group.Kind)
+	assert.Equal(t, "*World", group.EnvGoName)
+	assert.Equal(t, "Squad", group.BlackboardGoName)
+	require.Len(t, group.Members, 2)
+
+	// Members are sorted by Go method name: Flee, Rally.
+	assert.Equal(t, "Flee", group.Members[0].GoName)
+	assert.True(t, group.Members[0].Stages)
+	assert.False(t, group.Members[0].Mutates)
+
+	rally := group.Members[1]
+	assert.Equal(t, "Rally", rally.GoName)
+	assert.True(t, rally.Stages)
+	assert.True(t, rally.Mutates)
+
+	generated, err := Emit(surface)
+	require.NoError(t, err)
+	source := string(generated)
+
+	// Pinning both blackboard and environment drops all type parameters on RegisterActions.
+	assert.Contains(t, source,
+		"func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSession[Squad, *World]) *Actions)")
+	assert.Contains(t, source,
+		"resolve(session).Rally(call.Context(), bt.SessionIntents(session), bt.SessionBlackboardWriter(session), bt.CallBudget(call), arg0)")
+	assert.Contains(t, source,
+		`{Name: "leader", Type: "string", Nullable: false, Description: "entity reference the squad rallies to."}`)
+}
+
+func TestAnalyzeRejectsActionWithBlackboardWriterButNoIntents(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/actionbbnointents", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not take a bt.Intents parameter")
+}
+
+func TestAnalyzeRejectsActionGroupHoldingTheBlackboard(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/actionbbdirect", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "holds the host blackboard")
+	assert.Contains(t, err.Error(), "without marking it dirty")
+}
+
+func TestAnalyzeRejectsBlackboardWriterOnQuery(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/querybb", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "only a blackboard method or action may write the host blackboard")
+}

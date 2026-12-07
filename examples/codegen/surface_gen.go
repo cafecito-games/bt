@@ -573,7 +573,7 @@ func RegisterSurfaceEnums[B, E, P any](registry *bt.Registry[B, E, P]) error {
 
 // RegisterActions wires every Actions member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
-func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.LuaSession[B, *World]) *Actions) {
+func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSession[Squad, *World]) *Actions) {
 	bridge.Action("boost", bt.LuaActionDoc{
 		Name: "boost",
 		Parameters: []bt.LuaFunctionParamDoc{
@@ -582,7 +582,7 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 		Returns:     "bool",
 		Description: "Boost stages a buff on stat for the acting entity.",
 	}, luascript.Bool(false),
-		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[Squad, *World], call *bt.HostCall) (luascript.Value, error) {
 			arg0, err := call.ArgString(0)
 			if err != nil {
 				return luascript.Nil(), err
@@ -599,7 +599,7 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 		Returns:     "bool",
 		Description: "BoostUnless stages a buff on stat unless the target already carries an effect the filter matches, so a leaf can express a guard without two round trips.",
 	}, luascript.Bool(false),
-		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[Squad, *World], call *bt.HostCall) (luascript.Value, error) {
 			arg0, err := call.ArgString(0)
 			if err != nil {
 				return luascript.Nil(), err
@@ -620,8 +620,24 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 		Returns:     "bool",
 		Description: "Flee stages a retreat toward the spawn anchor.",
 	}, luascript.Bool(false),
-		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[Squad, *World], call *bt.HostCall) (luascript.Value, error) {
 			result := resolve(session).Flee(bt.SessionIntents(session))
+			return luascript.Bool(result), nil
+		})
+	bridge.Action("rally_squad", bt.LuaActionDoc{
+		Name: "rally_squad",
+		Parameters: []bt.LuaFunctionParamDoc{
+			{Name: "leader", Type: "string", Nullable: false, Description: "entity reference the squad rallies to."},
+		},
+		Returns:     "bool",
+		Description: "RallySquad records leadership and an alert on the host blackboard while staging a rally action against the world.",
+	}, luascript.Bool(false),
+		func(session *bt.LuaSession[Squad, *World], call *bt.HostCall) (luascript.Value, error) {
+			arg0, err := call.ArgString(0)
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			result := resolve(session).RallySquad(bt.SessionIntents(session), bt.SessionBlackboardWriter(session), arg0)
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("retreat", bt.LuaActionDoc{
@@ -633,7 +649,7 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 		Returns:     "bool",
 		Description: "Retreat stages a withdrawal toward the spawn anchor.",
 	}, luascript.Bool(false),
-		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
+		func(session *bt.LuaSession[Squad, *World], call *bt.HostCall) (luascript.Value, error) {
 			var arg0 bt.Optional[int32]
 			if !call.Arg(0).IsNil() {
 				supplied, err := call.ArgInt(0)

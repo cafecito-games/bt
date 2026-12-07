@@ -37,6 +37,7 @@
 ---@field is_cancelled fun(): boolean # IsCancelled reports whether the host has asked the current tick to stop early, so a long survey can abandon its remaining work.
 ---@field last_order_tick fun(): integer | nil # LastOrderTick reports the tick an order was last issued on, or nil when the acting entity has never been given one.
 ---@field observe fun(): BT.Observed | nil # Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
+---@field rally_squad fun(leader: string): boolean # RallySquad records leadership and an alert on the host blackboard while staging a rally action against the world.
 ---@field retreat fun(steps?: integer): boolean # Retreat stages a withdrawal toward the spawn anchor.
 ---@field scan fun(): integer # Scan sweeps every visible entity and charges the leaf for the work, so a leaf cannot sweep without bound inside its per-tick budget.
 ---@field self BT.SelfSnapshot # Self is the acting entity's own snapshot, read without a call.
