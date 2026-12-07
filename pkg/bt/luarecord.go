@@ -5,12 +5,36 @@ package bt
 
 import (
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"strings"
 
 	"github.com/cafecito-games/luascript/pkg/luascript"
 )
+
+// LuaRecord is a validated read-only view of a Lua table matching a declared
+// record shape.
+type LuaRecord struct {
+	value luascript.Value
+}
+
+// Get returns the member stored under key and whether it is present, reading
+// directly from the underlying table without cloning.
+func (record LuaRecord) Get(key string) (luascript.Value, bool) {
+	return record.value.TableGet(key)
+}
+
+// Len returns the number of entries in the underlying table.
+func (record LuaRecord) Len() int {
+	return record.value.TableLen()
+}
+
+// Entries iterates over the key-value entries in the underlying table without
+// cloning. Iteration order is unspecified.
+func (record LuaRecord) Entries() iter.Seq2[string, luascript.Value] {
+	return record.value.TableEntries()
+}
 
 // LuaRecordError reports a table a leaf passed to a host call that does not
 // match the parameter's declared shape.
@@ -31,7 +55,8 @@ func (err *LuaRecordError) Error() string {
 }
 
 // LuaRecordFields validates a Lua table a leaf authored against a declared
-// field list and returns its members.
+// field list and returns a read-only view of its members without cloning the
+// underlying table.
 //
 // It checks the structure only: the value is a table, and every key it carries
 // is a string naming a declared field. Member types, and which members are
@@ -42,28 +67,54 @@ func LuaRecordFields(
 	value luascript.Value,
 	class string,
 	declared []LuaFieldDoc,
-) (map[string]luascript.Value, error) {
-	table, isTable := value.AsTable()
-	if !isTable {
-		return nil, &LuaRecordError{
+) (LuaRecord, error) {
+	if value.Kind() != luascript.KindTable {
+		return LuaRecord{}, &LuaRecordError{
 			Class:  class,
 			Reason: fmt.Sprintf("expected a table, got %s", value.Kind()),
 		}
 	}
-	allowed := make(map[string]struct{}, len(declared))
-	for _, field := range declared {
-		allowed[field.Name] = struct{}{}
-	}
-	for key := range table {
-		if _, known := allowed[key]; !known {
-			return nil, &LuaRecordError{
+	if value.TableLen() > 0 {
+		const linearFieldLimit = 16
+		var allowed map[string]struct{}
+		if len(declared) > linearFieldLimit {
+			allowed = make(map[string]struct{}, len(declared))
+			for _, field := range declared {
+				allowed[field.Name] = struct{}{}
+			}
+		}
+		var unknownKey string
+		hasUnknown := false
+		for key := range value.TableEntries() {
+			var known bool
+			if allowed != nil {
+				_, known = allowed[key]
+			} else {
+				known = isDeclaredField(declared, key)
+			}
+			if !known && (!hasUnknown || key < unknownKey) {
+				unknownKey = key
+				hasUnknown = true
+			}
+		}
+		if hasUnknown {
+			return LuaRecord{}, &LuaRecordError{
 				Class:  class,
-				Field:  key,
+				Field:  unknownKey,
 				Reason: "no such field; declared fields are " + declaredFieldNames(declared),
 			}
 		}
 	}
-	return table, nil
+	return LuaRecord{value: value}, nil
+}
+
+func isDeclaredField(declared []LuaFieldDoc, name string) bool {
+	for _, field := range declared {
+		if field.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func declaredFieldNames(declared []LuaFieldDoc) string {
@@ -146,10 +197,10 @@ func (call *HostCall) ArgRecordFields(
 	index int,
 	class string,
 	declared []LuaFieldDoc,
-) (map[string]luascript.Value, error) {
+) (LuaRecord, error) {
 	fields, err := LuaRecordFields(call.Arg(index), class, declared)
 	if err != nil {
-		return nil, fmt.Errorf("argument #%d: %w", index+1, err)
+		return LuaRecord{}, fmt.Errorf("argument #%d: %w", index+1, err)
 	}
 	return fields, nil
 }

@@ -819,7 +819,7 @@ func effectFilterFromLua(value luascript.Value, argument int) (*EffectFilter, er
 		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
 	}
 	decoded := &EffectFilter{}
-	if member, present := members["mode"]; present && !member.IsNil() {
+	if member, present := members.Get("mode"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordString("EffectFilter", "mode", member)
 		if err != nil {
 			return nil, err
@@ -828,7 +828,7 @@ func effectFilterFromLua(value luascript.Value, argument int) (*EffectFilter, er
 	} else {
 		return nil, bt.LuaRecordMissing("EffectFilter", "mode")
 	}
-	if member, present := members["id"]; present && !member.IsNil() {
+	if member, present := members.Get("id"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordString("EffectFilter", "id", member)
 		if err != nil {
 			return nil, err
@@ -836,7 +836,7 @@ func effectFilterFromLua(value luascript.Value, argument int) (*EffectFilter, er
 		converted := string(decodedMember)
 		decoded.ID = &converted
 	}
-	if member, present := members["modifier"]; present && !member.IsNil() {
+	if member, present := members.Get("modifier"); present && !member.IsNil() {
 		nested, err := modifierFilterFromLua(member, argument)
 		if err != nil {
 			return nil, err
@@ -860,7 +860,7 @@ func modifierFilterFromLua(value luascript.Value, argument int) (*ModifierFilter
 		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
 	}
 	decoded := &ModifierFilter{}
-	if member, present := members["stat"]; present && !member.IsNil() {
+	if member, present := members.Get("stat"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordString("ModifierFilter", "stat", member)
 		if err != nil {
 			return nil, err
@@ -869,7 +869,7 @@ func modifierFilterFromLua(value luascript.Value, argument int) (*ModifierFilter
 	} else {
 		return nil, bt.LuaRecordMissing("ModifierFilter", "stat")
 	}
-	if member, present := members["value"]; present && !member.IsNil() {
+	if member, present := members.Get("value"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordFloat("ModifierFilter", "value", member)
 		if err != nil {
 			return nil, err
@@ -877,7 +877,7 @@ func modifierFilterFromLua(value luascript.Value, argument int) (*ModifierFilter
 		converted := float64(decodedMember)
 		decoded.Value = &converted
 	}
-	if member, present := members["min_remaining_ticks"]; present && !member.IsNil() {
+	if member, present := members.Get("min_remaining_ticks"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordInt("ModifierFilter", "min_remaining_ticks", member, -2147483648, 2147483647)
 		if err != nil {
 			return nil, err

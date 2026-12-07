@@ -723,7 +723,7 @@ func signalRequestFromLua(value luascript.Value, argument int) (*SignalRequest, 
 		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
 	}
 	decoded := &SignalRequest{}
-	if member, present := members["stance"]; present && !member.IsNil() {
+	if member, present := members.Get("stance"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordString("SignalRequest", "stance", member)
 		if err != nil {
 			return nil, err
@@ -732,7 +732,7 @@ func signalRequestFromLua(value luascript.Value, argument int) (*SignalRequest, 
 	} else {
 		return nil, bt.LuaRecordMissing("SignalRequest", "stance")
 	}
-	if member, present := members["range"]; present && !member.IsNil() {
+	if member, present := members.Get("range"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordInt("SignalRequest", "range", member, -2147483648, 2147483647)
 		if err != nil {
 			return nil, err
@@ -740,7 +740,7 @@ func signalRequestFromLua(value luascript.Value, argument int) (*SignalRequest, 
 		converted := int32(decodedMember)
 		decoded.Range = &converted
 	}
-	if member, present := members["wound"]; present && !member.IsNil() {
+	if member, present := members.Get("wound"); present && !member.IsNil() {
 		nested, err := woundFilterFromLua(member, argument)
 		if err != nil {
 			return nil, err
@@ -764,7 +764,7 @@ func woundFilterFromLua(value luascript.Value, argument int) (*WoundFilter, erro
 		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
 	}
 	decoded := &WoundFilter{}
-	if member, present := members["id"]; present && !member.IsNil() {
+	if member, present := members.Get("id"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordString("WoundFilter", "id", member)
 		if err != nil {
 			return nil, err
@@ -772,7 +772,7 @@ func woundFilterFromLua(value luascript.Value, argument int) (*WoundFilter, erro
 		converted := string(decodedMember)
 		decoded.ID = &converted
 	}
-	if member, present := members["min_severity"]; present && !member.IsNil() {
+	if member, present := members.Get("min_severity"); present && !member.IsNil() {
 		decodedMember, err := bt.LuaRecordFloat("WoundFilter", "min_severity", member)
 		if err != nil {
 			return nil, err

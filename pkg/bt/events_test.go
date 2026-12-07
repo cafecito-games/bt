@@ -203,6 +203,9 @@ return function(ctx, args)
 	if ctx.emit("bad_utf8_payload", "\xff\xfe") then
 		return "failure"
 	end
+	if ctx.emit("bad_utf8_key", { ["\xff\xfe"] = 1 }) then
+		return "failure"
+	end
 
 	local deep = { leaf = 1 }
 	for _ = 1, 16 do

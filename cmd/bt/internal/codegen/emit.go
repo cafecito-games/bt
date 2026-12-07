@@ -702,7 +702,7 @@ func emitRecordDecoder(buffer *bytes.Buffer, record Record) error {
 	fmt.Fprintf(buffer, "\tdecoded := &%s{}\n", record.GoName)
 
 	for _, field := range record.Fields {
-		fmt.Fprintf(buffer, "\tif member, present := members[%q]; present && !member.IsNil() {\n", field.LuaName)
+		fmt.Fprintf(buffer, "\tif member, present := members.Get(%q); present && !member.IsNil() {\n", field.LuaName)
 		assignment, err := recordFieldDecode(record, field)
 		if err != nil {
 			return err

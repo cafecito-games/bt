@@ -159,9 +159,8 @@ func luaValueToEventPayload(value luascript.Value, depth int) (any, bool) {
 		if depth >= MaxEventPayloadDepth {
 			return nil, false
 		}
-		fields, _ := value.AsTable()
-		converted := make(map[string]any, len(fields))
-		for key, item := range fields {
+		converted := make(map[string]any, value.TableLen())
+		for key, item := range value.TableEntries() {
 			if !utf8.ValidString(key) {
 				return nil, false
 			}
