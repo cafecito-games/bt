@@ -5,6 +5,112 @@ package bt
 
 import "fmt"
 
+const maxRetainedStagedIntents = 32
+
+type intentEntry[E any] struct {
+	fn       func(env E)
+	queueIdx int
+}
+
+type typedIntentQueue[E any] interface {
+	commitNext(env E)
+	reset()
+}
+
+type valueIntentItem[E, T any] struct {
+	apply func(env E, value T)
+	value T
+}
+
+type valueIntentQueue[E, T any] struct {
+	items []valueIntentItem[E, T]
+	head  int
+}
+
+func (queue *valueIntentQueue[E, T]) commitNext(env E) {
+	item := queue.items[queue.head]
+	queue.head++
+	item.apply(env, item.value)
+}
+
+func (queue *valueIntentQueue[E, T]) reset() {
+	if len(queue.items) > 0 {
+		clear(queue.items)
+		if cap(queue.items) > maxRetainedStagedIntents {
+			queue.items = nil
+		} else {
+			queue.items = queue.items[:0]
+		}
+	}
+	queue.head = 0
+}
+
+type intentBuffer[E any] struct {
+	entries         []intentEntry[E]
+	typedQueues     []typedIntentQueue[E]
+	hasTypedIntents bool
+}
+
+func (buf *intentBuffer[E]) stageFunc(apply func(env E)) {
+	buf.entries = append(buf.entries, intentEntry[E]{
+		fn:       apply,
+		queueIdx: -1,
+	})
+}
+
+func stageValueIntent[E, T any](buf *intentBuffer[E], value T, apply func(env E, value T)) {
+	var target *valueIntentQueue[E, T]
+	queueIdx := -1
+	for index, queue := range buf.typedQueues {
+		if typed, ok := queue.(*valueIntentQueue[E, T]); ok {
+			target = typed
+			queueIdx = index
+			break
+		}
+	}
+	if target == nil {
+		target = &valueIntentQueue[E, T]{}
+		queueIdx = len(buf.typedQueues)
+		buf.typedQueues = append(buf.typedQueues, target)
+	}
+	target.items = append(target.items, valueIntentItem[E, T]{
+		apply: apply,
+		value: value,
+	})
+	buf.entries = append(buf.entries, intentEntry[E]{
+		queueIdx: queueIdx,
+	})
+	buf.hasTypedIntents = true
+}
+
+func (buf *intentBuffer[E]) commit(env E) {
+	for index := range buf.entries {
+		entry := buf.entries[index]
+		if entry.queueIdx < 0 {
+			entry.fn(env)
+			continue
+		}
+		buf.typedQueues[entry.queueIdx].commitNext(env)
+	}
+}
+
+func (buf *intentBuffer[E]) reset() {
+	if len(buf.entries) > 0 {
+		clear(buf.entries)
+		if cap(buf.entries) > maxRetainedStagedIntents {
+			buf.entries = nil
+		} else {
+			buf.entries = buf.entries[:0]
+		}
+	}
+	if buf.hasTypedIntents {
+		for _, queue := range buf.typedQueues {
+			queue.reset()
+		}
+		buf.hasTypedIntents = false
+	}
+}
+
 // Intents stages deferred mutations of the host environment on behalf of a Lua
 // leaf. Mutating the environment directly from a host call would escape the
 // engine's commit semantics: the change would survive a leaf that goes on to
@@ -15,17 +121,31 @@ import "fmt"
 // A generated action group receives one as a parameter. The zero value stages
 // nothing, which keeps a group usable in a unit test that only reads.
 type Intents[E any] struct {
-	staged *[]func(env E)
-	env    E
+	buf *intentBuffer[E]
+	env E
 }
 
 // Do stages apply to run against the host environment if, and only if, the
 // calling leaf returns Running or Success.
 func (intents Intents[E]) Do(apply func(env E)) {
-	if intents.staged == nil || apply == nil {
+	if intents.buf == nil || apply == nil {
 		return
 	}
-	*intents.staged = append(*intents.staged, apply)
+	intents.buf.stageFunc(apply)
+}
+
+// StageValue stages a value-typed mutation to run against the host environment
+// if, and only if, the calling leaf returns Running or Success.
+//
+// Passing action parameters through value with a non-capturing apply function
+// avoids per-call closure heap allocations on hot paths while preserving exact
+// FIFO commit order alongside Intents.Do and full rollback on Failure or fault.
+// StageValue is a no-op when intents is the zero value or apply is nil.
+func StageValue[E, T any](intents Intents[E], value T, apply func(env E, value T)) {
+	if intents.buf == nil || apply == nil {
+		return
+	}
+	stageValueIntent(intents.buf, value, apply)
 }
 
 // Read runs inspect against the host environment now, so an action can decide
@@ -38,7 +158,7 @@ func (intents Intents[E]) Do(apply func(env E)) {
 // through it is writing to live state, outside the commit semantics Do exists
 // to honor. Mutate in Do.
 func (intents Intents[E]) Read(inspect func(env E)) {
-	if intents.staged == nil || inspect == nil {
+	if intents.buf == nil || inspect == nil {
 		return
 	}
 	inspect(intents.env)
@@ -51,7 +171,7 @@ func SessionIntents[B, E any](session *LuaSession[B, E]) Intents[E] {
 	if session == nil {
 		return Intents[E]{}
 	}
-	return Intents[E]{staged: &session.stagedIntents, env: session.env}
+	return Intents[E]{buf: &session.intents, env: session.env}
 }
 
 // Budget charges a Lua leaf's quotas for work a host call performs. The bridge
