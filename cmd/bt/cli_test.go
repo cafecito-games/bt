@@ -232,6 +232,117 @@ func TestCLIDescribeDefinitions(t *testing.T) {
 	assert.Equal(t, exitCodeUsage, code)
 }
 
+func TestCLIDescribeDefinitionsFromAPI(t *testing.T) {
+	t.Parallel()
+
+	// Capture the built-in definitions output and the published API spec JSON.
+	var builtinDefs, builtinStderr bytes.Buffer
+	code := runCLI([]string{"describe", "--definitions"}, strings.NewReader(""), &builtinDefs, &builtinStderr)
+	require.Equal(t, exitCodeOK, code, builtinStderr.String())
+	require.Empty(t, builtinStderr.String())
+
+	var describeJSON, describeStderr bytes.Buffer
+	code = runCLI([]string{"describe", "--json"}, strings.NewReader(""), &describeJSON, &describeStderr)
+	require.Equal(t, exitCodeOK, code, describeStderr.String())
+
+	var envelope struct {
+		API json.RawMessage `json:"api"`
+	}
+	require.NoError(t, json.Unmarshal(describeJSON.Bytes(), &envelope))
+	require.NotEmpty(t, envelope.API)
+
+	tempDir := t.TempDir()
+	specPath := filepath.Join(tempDir, "lua-leaf-api.json")
+	require.NoError(t, os.WriteFile(specPath, envelope.API, 0o600))
+
+	// Round trip from a file must be byte-identical and omit the input path.
+	var stdout, stderr bytes.Buffer
+	code = runCLI([]string{"describe", "--definitions", "--api", specPath}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	assert.Empty(t, stderr.String())
+	assert.Equal(t, builtinDefs.String(), stdout.String())
+	assert.NotContains(t, stdout.String(), specPath)
+
+	// Round trip from stdin via --api - must also be byte-identical.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--api", "-"}, bytes.NewReader(envelope.API), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	assert.Empty(t, stderr.String())
+	assert.Equal(t, builtinDefs.String(), stdout.String())
+
+	// --namespace applies to a caller-supplied spec.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--api", specPath, "--namespace", "WorldBT"}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	assert.Empty(t, stderr.String())
+	assert.Contains(t, stdout.String(), "---@class WorldBT.Context")
+	assert.NotContains(t, stdout.String(), "---@class BT.Context")
+
+	// Unknown top-level keys are tolerated so newer published specs still render.
+	var specMap map[string]any
+	require.NoError(t, json.Unmarshal(envelope.API, &specMap))
+	specMap["future_extension"] = map[string]any{"enabled": true}
+	unknownKeyBytes, err := json.Marshal(specMap)
+	require.NoError(t, err)
+
+	unknownKeyPath := filepath.Join(tempDir, "unknown-key.json")
+	require.NoError(t, os.WriteFile(unknownKeyPath, unknownKeyBytes, 0o600))
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--api", unknownKeyPath}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	assert.Empty(t, stderr.String())
+	assert.Equal(t, builtinDefs.String(), stdout.String())
+
+	// A skewed api_version warns on stderr and still renders.
+	specMap["api_version"] = 99
+	skewedBytes, err := json.Marshal(specMap)
+	require.NoError(t, err)
+
+	skewedPath := filepath.Join(tempDir, "skewed.json")
+	require.NoError(t, os.WriteFile(skewedPath, skewedBytes, 0o600))
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--api", skewedPath}, strings.NewReader(""), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	assert.Equal(t, builtinDefs.String(), stdout.String())
+	assert.Contains(t, stderr.String(), "api_version")
+	assert.Contains(t, stderr.String(), "99")
+
+	// --api without --definitions is a usage error.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--api", specPath}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, exitCodeUsage, code)
+
+	// --api with --allow-dynamic-memory is a usage error.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--api", specPath, "--allow-dynamic-memory"}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, exitCodeUsage, code)
+
+	// Malformed JSON exits with exitCodeFailure.
+	malformedPath := filepath.Join(tempDir, "malformed.json")
+	require.NoError(t, os.WriteFile(malformedPath, []byte(`{"api_version":`), 0o600))
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--api", malformedPath}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, exitCodeFailure, code)
+	assert.NotEmpty(t, stderr.String())
+
+	// A missing file exits with exitCodeFailure.
+	stdout.Reset()
+	stderr.Reset()
+	code = runCLI([]string{"describe", "--definitions", "--api", filepath.Join(tempDir, "missing.json")}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, exitCodeFailure, code)
+	assert.NotEmpty(t, stderr.String())
+}
+
 // The sentry example commits generated definitions so editors work on a fresh
 // checkout. Regenerate with:
 //
