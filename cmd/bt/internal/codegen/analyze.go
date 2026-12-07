@@ -169,12 +169,31 @@ func firstForeignError(pkg *packages.Package, ignorePath string, pending map[str
 				continue
 			}
 		}
-		if name, isUndefined := undefinedSymbol(packageError.Msg); isUndefined && pending[name] {
+		if staleGeneratedReference(packageError.Msg, pending) {
 			continue
 		}
 		return fmt.Errorf("bt codegen: package %s has errors: %v", pkg.Name, packageError)
 	}
 	return nil
+}
+
+// staleGeneratedReference reports whether a type error refers to a symbol this
+// run is about to declare or rewrite, either because the generated file does
+// not exist yet or because its previous signature is now stale (for example,
+// when a group switches between pointer and value receivers).
+func staleGeneratedReference(message string, pending map[string]bool) bool {
+	if name, isUndefined := undefinedSymbol(message); isUndefined && pending[name] {
+		return true
+	}
+	if rest, found := strings.CutPrefix(message, "in call to "); found {
+		if name, _, hasComma := strings.Cut(rest, ","); hasComma && pending[name] {
+			return true
+		}
+	}
+	if _, name, found := strings.Cut(message, " in argument to "); found && pending[name] {
+		return true
+	}
+	return false
 }
 
 // undefinedSymbol reads the name out of the compiler's undefined-identifier
@@ -198,6 +217,8 @@ func pendingSymbols(surface *Surface) map[string]bool {
 	pending := map[string]bool{
 		"RegisterSurfaceEnums": true,
 		"luaOptional":          true,
+		"luaOptionalHandle":    true,
+		"luaHandlePool":        true,
 		"luaList":              true,
 	}
 	for _, group := range surface.Groups {
@@ -421,6 +442,17 @@ func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 		entries = append(entries, entry{name: method.Name(), method: method})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+
+	valueReceiver := len(entries) > 0
+	for _, item := range entries {
+		if signature, isSignature := item.method.Type().(*types.Signature); isSignature && signature.Recv() != nil {
+			if _, isPointer := signature.Recv().Type().(*types.Pointer); isPointer {
+				valueReceiver = false
+				break
+			}
+		}
+	}
+	group.ValueReceiver = valueReceiver
 
 	luaNames := map[string]string{}
 	var envType, blackboardType types.Type

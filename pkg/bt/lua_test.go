@@ -1366,6 +1366,99 @@ end
 	assert.Empty(t, runtime.Faults())
 }
 
+func TestLuaSessionGroupCachesPerInvocation(t *testing.T) {
+	type resolvedGroup struct {
+		id int32
+	}
+
+	bridge := bt.MustNewLuaBridge[bt.Empty, bt.Empty]()
+	groupSlot := bridge.AllocGroupSlot()
+	nilSlot := bridge.AllocGroupSlot()
+
+	var resolveCalls int32
+	resolveGroup := func(session *bt.LuaSession[bt.Empty, bt.Empty]) *resolvedGroup {
+		return bt.SessionGroup(session, groupSlot, func(*bt.LuaSession[bt.Empty, bt.Empty]) *resolvedGroup {
+			resolveCalls++
+			return &resolvedGroup{id: resolveCalls}
+		})
+	}
+
+	var nilResolveCalls int32
+	resolveNilGroup := func(session *bt.LuaSession[bt.Empty, bt.Empty]) *resolvedGroup {
+		return bt.SessionGroup(session, nilSlot, func(*bt.LuaSession[bt.Empty, bt.Empty]) *resolvedGroup {
+			nilResolveCalls++
+			return nil
+		})
+	}
+
+	bridge.Query("first_id", bt.LuaFunctionDoc{Returns: "int32"}, luascript.Int(0),
+		func(session *bt.LuaSession[bt.Empty, bt.Empty], _ *bt.HostCall) (luascript.Value, error) {
+			return luascript.Int(int64(resolveGroup(session).id)), nil
+		})
+	bridge.Query("second_id", bt.LuaFunctionDoc{Returns: "int32"}, luascript.Int(0),
+		func(session *bt.LuaSession[bt.Empty, bt.Empty], _ *bt.HostCall) (luascript.Value, error) {
+			return luascript.Int(int64(resolveGroup(session).id)), nil
+		})
+	bridge.Query("is_nil_group", bt.LuaFunctionDoc{Returns: "bool"}, luascript.Bool(false),
+		func(session *bt.LuaSession[bt.Empty, bt.Empty], _ *bt.HostCall) (luascript.Value, error) {
+			return luascript.Bool(resolveNilGroup(session) == nil), nil
+		})
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:group-cache",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx)
+	local a = ctx.first_id()
+	local b = ctx.second_id()
+	local c = ctx.first_id()
+	if a ~= b or b ~= c then
+		error("expected same cached group instance within one invocation")
+	end
+	if not ctx.is_nil_group() or not ctx.is_nil_group() then
+		error("expected cached nil group")
+	end
+	return "success"
+end
+`),
+	}
+	treeJSON := []byte(`{"schema_version":1,"name":"cache","root":{"type":"lua:group-cache"}}`)
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"cache.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	root := set.MustBuild("cache", bt.Empty{})
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	tick := &bt.Tick[bt.Empty, bt.Empty]{
+		Number:     1,
+		Blackboard: &bt.Blackboard[bt.Empty]{},
+		Lua:        runtime,
+	}
+	assert.Equal(t, bt.Success, root.Tick(tick))
+	assert.Equal(t, int32(1), resolveCalls)
+	assert.Equal(t, int32(1), nilResolveCalls)
+
+	tick.Number = 2
+	assert.Equal(t, bt.Success, root.Tick(tick))
+	assert.Equal(t, int32(2), resolveCalls)
+	assert.Equal(t, int32(2), nilResolveCalls)
+
+	// Nil session or negative slot falls back directly to resolve.
+	var fallbackCalls int32
+	got := bt.SessionGroup(nil, -1, func(*bt.LuaSession[bt.Empty, bt.Empty]) *resolvedGroup {
+		fallbackCalls++
+		return &resolvedGroup{id: 99}
+	})
+	require.NotNil(t, got)
+	assert.Equal(t, int32(99), got.id)
+	assert.Equal(t, int32(1), fallbackCalls)
+}
+
 func BenchmarkLuaLeafTick(b *testing.B) {
 	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
 	bridge.Field(

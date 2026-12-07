@@ -124,10 +124,10 @@ type TownFields struct {
 }
 
 // Rally is the entity the town is currently falling back toward.
-func (f *TownFields) Rally() string { return f.town.Rally }
+func (f TownFields) Rally() string { return f.town.Rally }
 
 // AlertLevel is how loudly the town is currently calling for help.
-func (f *TownFields) AlertLevel() int32 { return f.town.AlertLevel }
+func (f TownFields) AlertLevel() int32 { return f.town.AlertLevel }
 
 // TownMethods update the host blackboard under ctx.blackboard. It holds no
 // *Town: writing through the handle is what marks the blackboard dirty, so a
@@ -138,7 +138,7 @@ type TownMethods struct {
 
 // Sight records that the acting entity saw a hostile worth sharing, and reports
 // the town's sighting count including this one.
-func (m *TownMethods) Sight(board bt.BlackboardWriter[Town]) int32 {
+func (m TownMethods) Sight(board bt.BlackboardWriter[Town]) int32 {
 	var total int32
 	board.Update(func(town *Town) {
 		town.Sightings++
@@ -151,7 +151,7 @@ func (m *TownMethods) Sight(board bt.BlackboardWriter[Town]) int32 {
 // in force afterward, so a leaf cannot quietly lower an alarm another raised.
 //
 // level: the alert level to raise to.
-func (m *TownMethods) Escalate(board bt.BlackboardWriter[Town], level int32) int32 {
+func (m TownMethods) Escalate(board bt.BlackboardWriter[Town], level int32) int32 {
 	var inForce int32
 	board.Update(func(town *Town) {
 		if level > town.AlertLevel {
@@ -169,10 +169,10 @@ type Fields struct {
 }
 
 // Threat is how dangerous the town currently believes its surroundings are.
-func (f *Fields) Threat() int32 { return f.world.Threat }
+func (f Fields) Threat() int32 { return f.world.Threat }
 
 // Self is the acting entity's own vitals, read without a call.
-func (f *Fields) Self() Vitals { return f.world.Self }
+func (f Fields) Self() Vitals { return f.world.Self }
 
 // Queries are charged, read-only host functions on ctx.
 type Queries struct {
@@ -182,10 +182,10 @@ type Queries struct {
 
 // Contacts returns every entity the acting entity can currently see, nearest
 // first. The list is empty when nothing is visible.
-func (q *Queries) Contacts() []Contact { return q.world.Visible }
+func (q Queries) Contacts() []Contact { return q.world.Visible }
 
 // Nearest returns the closest visible contact, or nil when nothing is in range.
-func (q *Queries) Nearest() *Contact {
+func (q Queries) Nearest() *Contact {
 	if len(q.world.Visible) == 0 {
 		return nil
 	}
@@ -199,7 +199,7 @@ func (q *Queries) Nearest() *Contact {
 // a leaf cannot describe a contact it never saw by writing a table.
 //
 // target: a record taken from ctx.contacts() or ctx.nearest().
-func (q *Queries) GapTo(target bt.Handle[Contact]) int32 {
+func (q Queries) GapTo(target bt.Handle[Contact]) int32 {
 	contact := target.Value()
 	if contact == nil {
 		return -1
@@ -210,7 +210,7 @@ func (q *Queries) GapTo(target bt.Handle[Contact]) int32 {
 // Sweep surveys every visible contact and charges the leaf for the work, so a
 // leaf cannot sweep without bound inside its per-call budget. It reports how
 // many of the contacts are hostile.
-func (q *Queries) Sweep(budget bt.Budget) int32 {
+func (q Queries) Sweep(budget bt.Budget) int32 {
 	budget.ChargeExecution(uint64(len(q.world.Visible)) * sweepCostPerContact)
 	var hostile int32
 	for index := range q.world.Visible {
@@ -225,7 +225,7 @@ func (q *Queries) Sweep(budget bt.Budget) int32 {
 // not visible.
 //
 // ref: an opaque entity reference taken from a contact record.
-func (q *Queries) DistanceTo(ref string) (int32, error) {
+func (q Queries) DistanceTo(ref string) (int32, error) {
 	for index := range q.world.Visible {
 		if q.world.Visible[index].Ref == ref {
 			return q.world.Visible[index].Distance, nil
@@ -244,7 +244,7 @@ type Actions struct {
 // Order stages a stance change for the acting entity.
 //
 // stance: the posture to adopt.
-func (a *Actions) Order(stage bt.Intents[*World], stance Stance) bool {
+func (a Actions) Order(stage bt.Intents[*World], stance Stance) bool {
 	stage.Do(func(world *World) {
 		world.Orders = append(world.Orders, string(stance))
 	})
@@ -254,7 +254,7 @@ func (a *Actions) Order(stage bt.Intents[*World], stance Stance) bool {
 // FallBack stages a withdrawal toward the rally point.
 //
 // steps: how many tiles to fall back; omit to fall back one tile.
-func (a *Actions) FallBack(stage bt.Intents[*World], steps bt.Optional[int32]) bool {
+func (a Actions) FallBack(stage bt.Intents[*World], steps bt.Optional[int32]) bool {
 	tiles := steps.Or(1)
 	if tiles <= 0 {
 		return false
@@ -303,7 +303,7 @@ func (request SignalRequest) Valid() bool {
 // request's wound filter, so a leaf can express a guard without two round trips.
 //
 // request: which stance to call for, and which contacts it concerns.
-func (a *Actions) Signal(stage bt.Intents[*World], request SignalRequest) bool {
+func (a Actions) Signal(stage bt.Intents[*World], request SignalRequest) bool {
 	if !request.Valid() {
 		return false
 	}
@@ -344,26 +344,26 @@ func woundFilterMatches(world *World, filter WoundFilter) bool {
 }
 
 // NewTownFields resolves the blackboard field group for one leaf invocation.
-func NewTownFields(session *bt.LuaSession[Town, *World]) *TownFields {
-	return &TownFields{town: session.Blackboard()}
+func NewTownFields(session *bt.LuaSession[Town, *World]) TownFields {
+	return TownFields{town: session.Blackboard()}
 }
 
 // NewTownMethods resolves the blackboard method group for one leaf invocation.
-func NewTownMethods(_ *bt.LuaSession[Town, *World]) *TownMethods {
-	return &TownMethods{}
+func NewTownMethods(_ *bt.LuaSession[Town, *World]) TownMethods {
+	return TownMethods{}
 }
 
 // NewFields resolves the field group for one leaf invocation.
-func NewFields(session *bt.LuaSession[Town, *World]) *Fields {
-	return &Fields{world: session.Env()}
+func NewFields(session *bt.LuaSession[Town, *World]) Fields {
+	return Fields{world: session.Env()}
 }
 
 // NewQueries resolves the query group for one leaf invocation.
-func NewQueries(session *bt.LuaSession[Town, *World]) *Queries {
-	return &Queries{world: session.Env()}
+func NewQueries(session *bt.LuaSession[Town, *World]) Queries {
+	return Queries{world: session.Env()}
 }
 
 // NewActions resolves the action group for one leaf invocation.
-func NewActions(_ *bt.LuaSession[Town, *World]) *Actions {
-	return &Actions{}
+func NewActions(_ *bt.LuaSession[Town, *World]) Actions {
+	return Actions{}
 }
