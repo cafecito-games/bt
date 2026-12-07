@@ -232,6 +232,7 @@ func TestAnalyzeReadsAnActionChannel(t *testing.T) {
 		"chase":    "movement",
 		"retreat":  "movement",
 		"cast":     "cast",
+		"dash":     "movement",
 		"shout":    "",
 		"set_home": "return_home",
 	}, channels, "an action declares its own channel; omitting the directive declares none")
@@ -256,11 +257,17 @@ func TestEmitPublishesAnActionChannel(t *testing.T) {
 	// The channel is independent of a //bt:name override.
 	assert.Regexp(t, `Name: +"set_home",\n\s+Channel: +"return_home",`, source)
 
+	// A directive written directly against a parameter documentation line is
+	// still the member's, and leaks into neither the parameter's hover text nor
+	// the member's.
+	assert.Regexp(t, `Name: +"dash",\n\s+Channel: +"movement",`, source)
+	assert.NotContains(t, source, "bt:channel")
+
 	// An action without the directive carries no channel key at all, so a
 	// surface that declares none regenerates unchanged.
 	assert.Regexp(t, `Name: +"shout",\n\s+Returns: +"bool",`, source)
-	assert.Equal(t, 5, strings.Count(source, "Channel:"),
-		"a channel is emitted for each of the five actions that declares one, and for no other")
+	assert.Equal(t, 6, strings.Count(source, "Channel:"),
+		"a channel is emitted for each of the six actions that declares one, and for no other")
 }
 
 func TestAnalyzeRejectsAChannelOnAMemberThatDoesNotStage(t *testing.T) {

@@ -511,19 +511,24 @@ func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func)
 	for parameter := range signature.Params().Variables() {
 		parameterNames = append(parameterNames, parameter.Name())
 	}
-	description, parameterDescriptions := splitParameterDocs(a.docs[docKey], parameterNames)
+	// A directive is not documentation, so it is read out of the raw comment
+	// and stripped before the rest is split into the member's description and
+	// its per-parameter hover text. Splitting first would lose a directive
+	// written directly under a parameter line, which runs until a blank line:
+	// the directive would be read as that parameter's documentation, leaking
+	// into the designer's hover text and declaring nothing.
+	doc := a.docs[docKey]
+	description, parameterDescriptions := splitParameterDocs(stripDirectives(doc), parameterNames)
 
 	member := &Member{
-		GoName:  method.Name(),
-		LuaName: snakeCase(method.Name()),
-		// A directive is not documentation, so it is read out of the comment
-		// and stripped before the rest becomes hover text.
-		Description: stripDirectives(description),
+		GoName:      method.Name(),
+		LuaName:     snakeCase(method.Name()),
+		Description: description,
 	}
-	if override, hasOverride := parseNameDirective(description); hasOverride {
+	if override, hasOverride := parseNameDirective(doc); hasOverride {
 		member.LuaName = override
 	}
-	channel, err := a.methodChannel(docKey, kind, description)
+	channel, err := a.methodChannel(docKey, kind, doc)
 	if err != nil {
 		return nil, err
 	}
