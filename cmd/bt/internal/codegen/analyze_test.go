@@ -419,6 +419,7 @@ func TestEmitPoolsHandlesCachesFieldDocsAndHandlesGroupReceivers(t *testing.T) {
 	assert.Contains(t, source, "return call.NewHandle(pointHandleType, &value.Origin)")
 	assert.Contains(t, source, "return luaOptionalHandle(call, value.Destination, pointHandleType)")
 	assert.Contains(t, source, "return call.NewHandle(itemHandleType, &records[index-1]), nil")
+	assert.Contains(t, source, "return luascript.Int(index), call.NewHandle(itemHandleType, &records[index-1]), nil")
 	assert.Contains(t, source, "func pointField(value *Point, field string) luascript.Value")
 
 	// Field docs are cached package-level slices referenced directly by decoders.

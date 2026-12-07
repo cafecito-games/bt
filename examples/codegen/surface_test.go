@@ -480,6 +480,169 @@ end
 	assert.Equal(t, "nil", stateString(t, state, "absent"), "an unknown field reads as nil")
 }
 
+// TestGeneratedListHandlesSupportPairsAndIpairs verifies that projected list
+// handles can be walked with both pairs() and ipairs() across empty, single,
+// and multi-element slices, including repeated passes, early break, and
+// out-of-range indexing.
+func TestGeneratedListHandlesSupportPairsAndIpairs(t *testing.T) {
+	t.Parallel()
+
+	registry, err := codegen.NewRegistry()
+	require.NoError(t, err)
+
+	source := `return function(ctx)
+	local visible = ctx.visible()
+
+	local function collect(iter)
+		local parts = {}
+		for key, item in iter(visible) do
+			if type(key) ~= "number" or key % 1 ~= 0 then
+				error("expected integer key, got " .. type(key))
+			end
+			parts[#parts + 1] = tostring(key) .. ":" .. item.ref
+		end
+		return table.concat(parts, ",")
+	end
+
+	local pairsFirst = collect(pairs)
+	local pairsSecond = collect(pairs)
+	local ipairsFirst = collect(ipairs)
+	local ipairsSecond = collect(ipairs)
+
+	local pairsBreak = ""
+	for key, item in pairs(visible) do
+		pairsBreak = tostring(key) .. ":" .. item.ref
+		break
+	end
+	local pairsAfterBreak = collect(pairs)
+
+	local ipairsBreak = ""
+	for key, item in ipairs(visible) do
+		ipairsBreak = tostring(key) .. ":" .. item.ref
+		break
+	end
+	local ipairsAfterBreak = collect(ipairs)
+
+	ctx.state.set("len", #visible)
+	ctx.state.set("pairs_first", pairsFirst)
+	ctx.state.set("pairs_second", pairsSecond)
+	ctx.state.set("ipairs_first", ipairsFirst)
+	ctx.state.set("ipairs_second", ipairsSecond)
+	ctx.state.set("pairs_break", pairsBreak)
+	ctx.state.set("pairs_after_break", pairsAfterBreak)
+	ctx.state.set("ipairs_break", ipairsBreak)
+	ctx.state.set("ipairs_after_break", ipairsAfterBreak)
+	ctx.state.set("below_zero", tostring(visible[-1]))
+	ctx.state.set("zero", tostring(visible[0]))
+	ctx.state.set("past_end", tostring(visible[#visible + 1]))
+	return "success"
+end
+`
+	treeSet, err := registry.CompileTreeSet(
+		map[string][]byte{"list-iter.json": []byte(`{"schema_version":1,"name":"list-iter","root":{"type":"lua:list-iter"}}`)},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type: "lua:list-iter", APIVersion: bt.LuaLeafAPIVersion, Source: []byte(source),
+			StateKeys: []bt.MemoryKeyDeclaration{
+				{Name: "len", Type: bt.MemoryValueTypeInt64},
+				{Name: "pairs_first", Type: bt.MemoryValueTypeString},
+				{Name: "pairs_second", Type: bt.MemoryValueTypeString},
+				{Name: "ipairs_first", Type: bt.MemoryValueTypeString},
+				{Name: "ipairs_second", Type: bt.MemoryValueTypeString},
+				{Name: "pairs_break", Type: bt.MemoryValueTypeString},
+				{Name: "pairs_after_break", Type: bt.MemoryValueTypeString},
+				{Name: "ipairs_break", Type: bt.MemoryValueTypeString},
+				{Name: "ipairs_after_break", Type: bt.MemoryValueTypeString},
+				{Name: "below_zero", Type: bt.MemoryValueTypeString},
+				{Name: "zero", Type: bt.MemoryValueTypeString},
+				{Name: "past_end", Type: bt.MemoryValueTypeString},
+			},
+		}}},
+	)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name          string
+		visible       []codegen.Observed
+		expectedLen   int64
+		expectedAll   string
+		expectedBreak string
+	}{
+		{
+			name:          "nil slice",
+			visible:       nil,
+			expectedLen:   0,
+			expectedAll:   "",
+			expectedBreak: "",
+		},
+		{
+			name:          "empty slice",
+			visible:       []codegen.Observed{},
+			expectedLen:   0,
+			expectedAll:   "",
+			expectedBreak: "",
+		},
+		{
+			name:          "one element",
+			visible:       []codegen.Observed{{Ref: "solo"}},
+			expectedLen:   1,
+			expectedAll:   "1:solo",
+			expectedBreak: "1:solo",
+		},
+		{
+			name: "multiple elements",
+			visible: []codegen.Observed{
+				{Ref: "alpha"},
+				{Ref: "beta"},
+				{Ref: "gamma"},
+			},
+			expectedLen:   3,
+			expectedAll:   "1:alpha,2:beta,3:gamma",
+			expectedBreak: "1:alpha",
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			runtime, runtimeErr := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+			require.NoError(t, runtimeErr)
+			runtime.BeginTick(1)
+
+			blackboard := &bt.Blackboard[codegen.Squad]{}
+			status := treeSet.MustBuild("list-iter", bt.Empty{}).Tick(&bt.Tick[codegen.Squad, *codegen.World]{
+				Number: 1, Blackboard: blackboard, Env: &codegen.World{Visible: testCase.visible}, Lua: runtime,
+			})
+			require.Empty(t, runtime.Faults())
+			require.Equal(t, bt.Success, status)
+
+			paths := blackboard.NodeStateSnapshot()
+			require.Len(t, paths, 1)
+			var state *bt.MemoryScope
+			for path := range paths {
+				state = blackboard.NodeState(path)
+			}
+			require.NotNil(t, state)
+
+			assert.Equal(t, testCase.expectedLen, stateInt(t, state, "len"))
+			assert.Equal(t, testCase.expectedAll, stateString(t, state, "pairs_first"))
+			assert.Equal(t, testCase.expectedAll, stateString(t, state, "pairs_second"),
+				"repeated pairs() within the same call yields the same order")
+			assert.Equal(t, testCase.expectedAll, stateString(t, state, "ipairs_first"))
+			assert.Equal(t, testCase.expectedAll, stateString(t, state, "ipairs_second"),
+				"repeated ipairs() within the same call yields the same order")
+			assert.Equal(t, testCase.expectedBreak, stateString(t, state, "pairs_break"))
+			assert.Equal(t, testCase.expectedAll, stateString(t, state, "pairs_after_break"),
+				"breaking out of pairs() leaves subsequent iterations unaffected")
+			assert.Equal(t, testCase.expectedBreak, stateString(t, state, "ipairs_break"))
+			assert.Equal(t, testCase.expectedAll, stateString(t, state, "ipairs_after_break"),
+				"breaking out of ipairs() leaves subsequent iterations unaffected")
+			assert.Equal(t, "nil", stateString(t, state, "below_zero"))
+			assert.Equal(t, "nil", stateString(t, state, "zero"))
+			assert.Equal(t, "nil", stateString(t, state, "past_end"))
+		})
+	}
+}
+
 func stateString(t *testing.T, scope *bt.MemoryScope, key string) string {
 	t.Helper()
 	value, ok := scope.Get(key)

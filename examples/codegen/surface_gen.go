@@ -111,6 +111,21 @@ var effectListHandleType = mustHandleType("bt.Effect[]", luascript.HandleTypeOpt
 		}
 		return call.NewHandle(effectHandleType, &records[index-1]), nil
 	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]Effect)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(effectHandleType, &records[index-1]), nil
+	},
 })
 
 // effectFilterField reads one projected field of EffectFilter.
@@ -165,6 +180,21 @@ var effectFilterListHandleType = mustHandleType("bt.EffectFilter[]", luascript.H
 		}
 		return call.NewHandle(effectFilterHandleType, &records[index-1]), nil
 	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]EffectFilter)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(effectFilterHandleType, &records[index-1]), nil
+	},
 })
 
 // modifierField reads one projected field of Modifier.
@@ -216,6 +246,21 @@ var modifierListHandleType = mustHandleType("bt.Modifier[]", luascript.HandleTyp
 			return luascript.Nil(), nil
 		}
 		return call.NewHandle(modifierHandleType, &records[index-1]), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]Modifier)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(modifierHandleType, &records[index-1]), nil
 	},
 })
 
@@ -271,6 +316,21 @@ var modifierFilterListHandleType = mustHandleType("bt.ModifierFilter[]", luascri
 		}
 		return call.NewHandle(modifierFilterHandleType, &records[index-1]), nil
 	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]ModifierFilter)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(modifierFilterHandleType, &records[index-1]), nil
+	},
 })
 
 // movementField reads one projected field of Movement.
@@ -322,6 +382,21 @@ var movementListHandleType = mustHandleType("bt.Movement[]", luascript.HandleTyp
 			return luascript.Nil(), nil
 		}
 		return call.NewHandle(movementHandleType, &records[index-1]), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]Movement)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(movementHandleType, &records[index-1]), nil
 	},
 })
 
@@ -383,6 +458,21 @@ var observedListHandleType = mustHandleType("bt.Observed[]", luascript.HandleTyp
 		}
 		return call.NewHandle(observedHandleType, &records[index-1]), nil
 	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]Observed)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(observedHandleType, &records[index-1]), nil
+	},
 })
 
 // selfSnapshotField reads one projected field of SelfSnapshot.
@@ -435,6 +525,21 @@ var selfSnapshotListHandleType = mustHandleType("bt.SelfSnapshot[]", luascript.H
 		}
 		return call.NewHandle(selfSnapshotHandleType, &records[index-1]), nil
 	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]SelfSnapshot)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(selfSnapshotHandleType, &records[index-1]), nil
+	},
 })
 
 // stepField reads one projected field of Step.
@@ -486,6 +591,21 @@ var stepListHandleType = mustHandleType("bt.Step[]", luascript.HandleTypeOptions
 			return luascript.Nil(), nil
 		}
 		return call.NewHandle(stepHandleType, &records[index-1]), nil
+	},
+	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+		records, _ := call.Receiver().([]Step)
+		index := int64(1)
+		if !previousKey.IsNil() {
+			previous, isInt := previousKey.AsInt()
+			if !isInt || previous < 1 || previous >= int64(len(records)) {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			index = previous + 1
+		}
+		if index > int64(len(records)) {
+			return luascript.Nil(), luascript.Nil(), nil
+		}
+		return luascript.Int(index), call.NewHandle(stepHandleType, &records[index-1]), nil
 	},
 })
 
