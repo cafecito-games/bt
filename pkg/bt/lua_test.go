@@ -776,6 +776,187 @@ end
 	assert.Zero(t, shadowedBlackboard)
 }
 
+func TestLuaBridgeComputedMemoizationIdentityAndFrozenScopes(t *testing.T) {
+	t.Parallel()
+
+	var computedCalls int
+	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
+	bridge.BlackboardField(
+		"computed_waypoint",
+		bt.LuaFieldDoc{Name: "computed_waypoint", Type: "int32"},
+		luascript.Int(0),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			computedCalls++
+			return luascript.Int(int64(session.Blackboard().Waypoint * 10))
+		},
+	)
+	bridge.Query(
+		"noop_query",
+		bt.LuaFunctionDoc{Name: "noop_query", Returns: "bool"},
+		luascript.Bool(true),
+		func(_ *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *bt.HostCall) (luascript.Value, error) {
+			return luascript.Bool(true), nil
+		},
+	)
+	bridge.BlackboardMethod(
+		"bump_waypoint",
+		true,
+		bt.LuaFunctionDoc{Name: "blackboard.bump_waypoint", Returns: "int32"},
+		luascript.Int(0),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *bt.HostCall) (luascript.Value, error) {
+			session.Blackboard().Waypoint++
+			session.MarkBlackboardDirty()
+			return luascript.Int(int64(session.Blackboard().Waypoint)), nil
+		},
+	)
+	registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:proxy-contracts",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx)
+	-- Identity of proxies and bound functions stays stable across repeated lookups.
+	assert(ctx.blackboard == ctx.blackboard)
+	assert(ctx.state == ctx.state)
+	assert(ctx.blackboard.custom == ctx.blackboard.custom)
+	assert(ctx.noop_query == ctx.noop_query)
+
+	-- Detached dot-call functions work without a receiver argument.
+	local query = ctx.noop_query
+	assert(query())
+
+	-- Computed BlackboardField is memoized across repeated reads and non-mutating queries.
+	assert(ctx.blackboard.computed_waypoint == 20)
+	assert(ctx.blackboard.computed_waypoint == 20)
+	assert(ctx.noop_query())
+	assert(ctx.blackboard.computed_waypoint == 20)
+
+	-- Mutating blackboard method invalidates computed BlackboardField cache.
+	assert(ctx.blackboard.bump_waypoint() == 3)
+	assert(ctx.blackboard.computed_waypoint == 30)
+
+	-- Mutating host field via blackboard.set invalidates computed cache too.
+	assert(ctx.blackboard.set("waypoint", 5))
+	assert(ctx.blackboard.computed_waypoint == 50)
+
+	-- All proxy scopes reject writes and non-string memory keys behave as documented.
+	assert(not pcall(function() ctx.injected = 1 end))
+	assert(not pcall(function() ctx.blackboard.injected = 1 end))
+	assert(not pcall(function() ctx.blackboard.custom.injected = 1 end))
+	assert(not pcall(function() ctx.state.injected = 1 end))
+	local ok, err = pcall(ctx.state.get, 123)
+	assert(not ok and string.find(tostring(err), "state.get: expected string key", 1, true))
+	assert(ctx.state.set(123, "bad") == false)
+	assert(ctx.state.clear(123) == false)
+
+	-- pairs() on state scope yields all three methods in deterministic order.
+	local state_keys_first = {}
+	for key in pairs(ctx.state) do
+		state_keys_first[#state_keys_first + 1] = key
+	end
+	local state_keys_second = {}
+	for key in pairs(ctx.state) do
+		state_keys_second[#state_keys_second + 1] = key
+	end
+	assert(table.concat(state_keys_first, ",") == table.concat(state_keys_second, ","))
+	table.sort(state_keys_first)
+	assert(table.concat(state_keys_first, ",") == "clear,get,set")
+	return "success"
+end
+`),
+	}
+	treeJSON := []byte(`{"schema_version":1,"name":"proxy-contracts","root":{"type":"lua:proxy-contracts"}}`)
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"proxy-contracts.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+	blackboard := &bt.Blackboard[ecsBlackboard]{Data: ecsBlackboard{Waypoint: 2}}
+	status := set.MustBuild("proxy-contracts", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+		Number:     1,
+		Blackboard: blackboard,
+		Env:        &ecsEnv{},
+		Lua:        runtime,
+	})
+	assert.Equal(t, bt.Success, status)
+	assert.Empty(t, runtime.Faults())
+	assert.Equal(t, int32(5), blackboard.Data.Waypoint)
+	assert.Equal(t, 3, computedCalls)
+}
+
+func TestLuaBridgeConcurrentRuntimesWithHostSurface(t *testing.T) {
+	t.Parallel()
+
+	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
+	bridge.Field("self_hp", bt.LuaFieldDoc{Type: "int32"}, luascript.Int(0), func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+		return luascript.Int(int64(session.Env().SelfHP))
+	})
+	bridge.Query("double_hp", bt.LuaFunctionDoc{Returns: "int32"}, luascript.Int(0), func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *bt.HostCall) (luascript.Value, error) {
+		return luascript.Int(int64(session.Env().SelfHP * 2)), nil
+	})
+	bridge.Action("record_hp", bt.LuaActionDoc{Returns: "bool"}, luascript.Bool(true), func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], call *bt.HostCall) (luascript.Value, error) {
+		value, err := call.ArgInt(0)
+		if err != nil {
+			return luascript.Bool(false), nil
+		}
+		session.Blackboard().Waypoint = int32(value)
+		session.MarkBlackboardDirty()
+		return luascript.Bool(true), nil
+	})
+	registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:concurrent-surface",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx)
+	local doubled = ctx.double_hp()
+	assert(doubled == ctx.self_hp * 2)
+	assert(ctx.record_hp(doubled))
+	assert(ctx.blackboard.waypoint == doubled)
+	return "success"
+end
+`),
+	}
+	treeJSON := []byte(`{"schema_version":1,"name":"concurrent-surface","root":{"type":"lua:concurrent-surface"}}`)
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"concurrent-surface.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	var waitGroup sync.WaitGroup
+	for worker := range 8 {
+		waitGroup.Add(1)
+		go func(workerID int) {
+			defer waitGroup.Done()
+			root := set.MustBuild("concurrent-surface", bt.Empty{})
+			runtime, rtErr := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+			if !assert.NoError(t, rtErr) {
+				return
+			}
+			blackboard := &bt.Blackboard[ecsBlackboard]{}
+			for tickIndex := int64(1); tickIndex <= 20; tickIndex++ {
+				expectedHP := int32((workerID+1)*100 + int(tickIndex))
+				status := root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+					Number:     tickIndex,
+					Blackboard: blackboard,
+					Env:        &ecsEnv{SelfHP: expectedHP},
+					Lua:        runtime,
+				})
+				assert.Equal(t, bt.Success, status)
+				assert.Empty(t, runtime.Faults())
+				assert.Equal(t, expectedHP*2, blackboard.Data.Waypoint)
+			}
+		}(worker)
+	}
+	waitGroup.Wait()
+}
+
 func BenchmarkLuaLeafTick(b *testing.B) {
 	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
 	bridge.Field(
