@@ -26,7 +26,7 @@ type TreeDocument struct {
 	Comment string `json:"comment,omitempty" doc:"Authoring note. Ignored by the compiler."`
 	// SharedBlackboardKeys optionally declares per-tree host-owned typed memory
 	// keys accessible to Lua leaves in this tree.
-	SharedBlackboardKeys []MemoryKeyDeclaration `json:"shared_blackboard_keys,omitempty" doc:"Per-tree host-owned typed memory keys every Lua leaf in this tree may read and write."`
+	SharedBlackboardKeys []MemoryKeyDeclaration `json:"shared_blackboard_keys,omitempty" nullable:"false" doc:"Per-tree host-owned typed memory keys every Lua leaf in this tree may read and write."`
 	// Root is the root node of the tree. Required.
 	Root *NodeSpec `json:"root" doc:"The tree's root node. Required."`
 }
