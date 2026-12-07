@@ -489,6 +489,17 @@ func (session *LuaSession[B, E]) commitIntents() {
 	}
 }
 
+// reservedContextNames are the ctx member names the engine owns: the fields it
+// projects itself plus emit, the action the engine-owned events channel owns.
+// A host registering one of them would shadow engine behavior the generated
+// definitions still document.
+var reservedContextNames = map[string]struct{}{
+	"tick":            {},
+	"blackboard":      {},
+	"state":           {},
+	luaEmitActionName: {},
+}
+
 type luaFieldBinding[B, E any] struct {
 	doc     LuaFieldDoc
 	resolve func(session *LuaSession[B, E]) luascript.Value
@@ -701,7 +712,7 @@ func (bridge *LuaBridge[B, E]) Field(
 	if name == "" || resolve == nil {
 		panic("bt: LuaBridge.Field requires non-empty name and non-nil resolver")
 	}
-	if name == "tick" || name == "blackboard" || name == "state" {
+	if _, reserved := reservedContextNames[name]; reserved {
 		panic(fmt.Sprintf("bt: LuaBridge.Field name %q is reserved", name))
 	}
 	bridge.contextFields[name] = luaFieldBinding[B, E]{
@@ -744,7 +755,7 @@ func (bridge *LuaBridge[B, E]) Query(
 	if name == "" || fn == nil {
 		panic("bt: LuaBridge.Query requires non-empty name and non-nil function")
 	}
-	if name == "blackboard" || name == "state" || name == "tick" {
+	if _, reserved := reservedContextNames[name]; reserved {
 		panic(fmt.Sprintf("bt: LuaBridge.Query name %q is reserved", name))
 	}
 	bridge.queries[name] = luaQueryBinding[B, E]{
@@ -767,7 +778,7 @@ func (bridge *LuaBridge[B, E]) Action(
 	if name == "" || fn == nil {
 		panic("bt: LuaBridge.Action requires non-empty name and non-nil function")
 	}
-	if name == "blackboard" || name == "state" || name == "tick" {
+	if _, reserved := reservedContextNames[name]; reserved {
 		panic(fmt.Sprintf("bt: LuaBridge.Action name %q is reserved", name))
 	}
 	bridge.actions[name] = luaActionBinding[B, E]{

@@ -91,6 +91,15 @@ type LuaActionDoc struct {
 	Description string `json:"description,omitempty"`
 }
 
+// LuaChannelDoc documents one named side-effect channel that ctx actions stage
+// onto, naming the actions that feed it. It is the read side of
+// LuaActionDoc.Channel.
+type LuaChannelDoc struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Actions     []string `json:"actions,omitempty"`
+}
+
 // MemoryValueTypeDoc documents one host-enforced typed memory value kind.
 type MemoryValueTypeDoc struct {
 	Type                MemoryValueType `json:"type"`
@@ -121,6 +130,8 @@ type LuaAPILimitsDoc struct {
 	MaxSharedBlackboardKeysPerTree int    `json:"max_shared_blackboard_keys_per_tree"`
 	MaxMemoryStringBytes           int    `json:"max_memory_string_bytes"`
 	MemoryKeyNamePattern           string `json:"memory_key_name_pattern"`
+	MaxEventNameBytes              int    `json:"max_event_name_bytes"`
+	MaxEventPayloadDepth           int    `json:"max_event_payload_depth"`
 }
 
 // LuaLeafAPISpec is the machine-readable specification derived from a Registry
@@ -141,6 +152,7 @@ type LuaLeafAPISpec struct {
 	ContextFields     []LuaFieldDoc         `json:"context_fields"`
 	Queries           []LuaFunctionDoc      `json:"queries,omitempty"`
 	Actions           []LuaActionDoc        `json:"actions,omitempty"`
+	Channels          []LuaChannelDoc       `json:"channels,omitempty"`
 	CommitSemantics   LuaCommitSemanticsDoc `json:"commit_semantics"`
 	FaultReasons      []LuaFaultReason      `json:"fault_reasons"`
 }
@@ -295,6 +307,8 @@ func (registry *Registry[B, E, P]) LuaLeafAPIMetadata() (LuaLeafAPISpec, error) 
 			MaxSharedBlackboardKeysPerTree: bridge.maxSharedKeys,
 			MaxMemoryStringBytes:           MaxMemoryStringBytes,
 			MemoryKeyNamePattern:           MemoryKeyNamePattern,
+			MaxEventNameBytes:              MaxEventNameBytes,
+			MaxEventPayloadDepth:           MaxEventPayloadDepth,
 		},
 		Nodes:             registry.NodeCatalogMetadata(),
 		Bindings:          registry.BindingCatalogMetadata(),
@@ -305,6 +319,7 @@ func (registry *Registry[B, E, P]) LuaLeafAPIMetadata() (LuaLeafAPISpec, error) 
 		ContextFields:     contextFields,
 		Queries:           queries,
 		Actions:           actions,
+		Channels:          bridge.channelDocs(),
 		CommitSemantics: LuaCommitSemanticsDoc{
 			Running: "Commits staged host blackboard fields, ctx.state writes, shared blackboard writes, and staged host intents; returns Running.",
 			Success: "Commits staged host blackboard fields, ctx.state writes, shared blackboard writes, and staged host intents; returns Success.",
