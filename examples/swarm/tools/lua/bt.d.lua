@@ -19,7 +19,7 @@
 ---@field custom BT.BlackboardCustom # Tree-shared host-owned typed memory declared by the tree's shared_blackboard_keys.
 ---@field escalate fun(level: integer): integer # Escalate raises the town's alert level to at least level and reports the level in force afterward, so a leaf cannot quietly lower an alarm another raised.
 ---@field rally string # Rally is the entity the town is currently falling back toward.
----@field read fun(): table # Returns a fresh frozen table of every host blackboard field, reflecting writes staged earlier in this invocation.
+---@field read fun(): table # Returns a fresh frozen table of every host blackboard field and read-only zero-argument blackboard method, reflecting writes staged earlier in this invocation.
 ---@field sight fun(): integer # Sight records that the acting entity saw a hostile worth sharing, and reports the town's sighting count including this one.
 
 ---@class BT.BlackboardCustom

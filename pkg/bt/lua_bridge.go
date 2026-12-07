@@ -279,6 +279,10 @@ type luaBlackboardMethodBinding[B, E any] struct {
 	probe   luascript.Value
 }
 
+func (binding luaBlackboardMethodBinding[B, E]) isSnapshotEligible() bool {
+	return !binding.mutates && len(binding.doc.Parameters) == 0
+}
+
 // LuaBridge configures how host state B, host environment E, custom memory
 // types, queries, and actions are projected into sandboxed Lua leaves.
 type LuaBridge[B, E any] struct {
@@ -507,6 +511,8 @@ func (bridge *LuaBridge[B, E]) Action(
 
 // BlackboardMethod registers a custom charged method on ctx.blackboard.<name>(...).
 // When mutates is true, invoking it invalidates the Lua-side blackboard memo cache.
+// Read-only methods with no declared parameters (mutates == false and
+// len(doc.Parameters) == 0) are also included in ctx.blackboard.read() snapshots.
 func (bridge *LuaBridge[B, E]) BlackboardMethod(
 	name string,
 	mutates bool,
@@ -538,8 +544,30 @@ func (bridge *LuaBridge[B, E]) BlackboardMethod(
 	return bridge
 }
 
+func (bridge *LuaBridge[B, E]) snapshotBlackboardMethodNames() []string {
+	var names []string
+	for name, binding := range bridge.blackboardMethods {
+		if binding.isSnapshotEligible() {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (bridge *LuaBridge[B, E]) hasSnapshotBlackboardMethods() bool {
+	for _, binding := range bridge.blackboardMethods {
+		if binding.isSnapshotEligible() {
+			return true
+		}
+	}
+	return false
+}
+
 func (bridge *LuaBridge[B, E]) hasHostBlackboardFields() bool {
-	return len(bridge.hostSchema.orderedNames) > 0 || len(bridge.blackboardFields) > 0
+	return len(bridge.hostSchema.orderedNames) > 0 ||
+		len(bridge.blackboardFields) > 0 ||
+		bridge.hasSnapshotBlackboardMethods()
 }
 
 func (bridge *LuaBridge[B, E]) memoryTypeSpecs() map[MemoryValueType]memoryTypeSpec {
@@ -683,7 +711,7 @@ func (bridge *LuaBridge[B, E]) queryDocs() []LuaFunctionDoc {
 		docs = append(docs, LuaFunctionDoc{
 			Name:        "blackboard.read",
 			Returns:     "table",
-			Description: "Returns a fresh frozen table of every host blackboard field, reflecting writes staged earlier in this invocation.",
+			Description: "Returns a fresh frozen table of every host blackboard field and read-only zero-argument blackboard method, reflecting writes staged earlier in this invocation.",
 		})
 		if bridge.hostSchema.hasWritable {
 			docs = append(docs, LuaFunctionDoc{
@@ -733,15 +761,16 @@ func (bridge *LuaBridge[B, E]) actionDocs() []LuaActionDoc {
 // shared across concurrent LuaRuntimes, while each LuaRuntime pins its own
 // dot-callable method bindings in a boundLuaBridge.
 type compiledLuaBridge[B, E any] struct {
-	bridge                *LuaBridge[B, E]
-	hasHostFields         bool
-	hasWritableHostFields bool
-	hasBlackboardHandle   bool
-	contextMemberNames    []string
-	blackboardFieldNames  []string
-	blackboardMemberNames []string
-	contextHandleType     *luascript.HandleType
-	blackboardHandleType  *luascript.HandleType
+	bridge                        *LuaBridge[B, E]
+	hasHostFields                 bool
+	hasWritableHostFields         bool
+	hasBlackboardHandle           bool
+	contextMemberNames            []string
+	blackboardFieldNames          []string
+	blackboardSnapshotMethodNames []string
+	blackboardMemberNames         []string
+	contextHandleType             *luascript.HandleType
+	blackboardHandleType          *luascript.HandleType
 }
 
 // boundLuaBridge holds the per-LuaRuntime pinned dot-callable functions and
@@ -781,6 +810,7 @@ func (bridge *LuaBridge[B, E]) compile() (*compiledLuaBridge[B, E], error) {
 	contextMemberNames := sortedKeys(contextMemberSet)
 
 	blackboardFieldNames := bridge.allBlackboardDataFieldNames()
+	blackboardSnapshotMethodNames := bridge.snapshotBlackboardMethodNames()
 	blackboardMemberSet := make(map[string]struct{}, 4+len(bridge.blackboardMethods)+len(blackboardFieldNames))
 	blackboardMemberSet["custom"] = struct{}{}
 	if hasHostFields {
@@ -802,13 +832,14 @@ func (bridge *LuaBridge[B, E]) compile() (*compiledLuaBridge[B, E], error) {
 	blackboardMemberNames := sortedKeys(blackboardMemberSet)
 
 	compiled := &compiledLuaBridge[B, E]{
-		bridge:                bridge,
-		hasHostFields:         hasHostFields,
-		hasWritableHostFields: hasWritableHostFields,
-		hasBlackboardHandle:   hasBlackboardHandle,
-		contextMemberNames:    contextMemberNames,
-		blackboardFieldNames:  blackboardFieldNames,
-		blackboardMemberNames: blackboardMemberNames,
+		bridge:                        bridge,
+		hasHostFields:                 hasHostFields,
+		hasWritableHostFields:         hasWritableHostFields,
+		hasBlackboardHandle:           hasBlackboardHandle,
+		contextMemberNames:            contextMemberNames,
+		blackboardFieldNames:          blackboardFieldNames,
+		blackboardSnapshotMethodNames: blackboardSnapshotMethodNames,
+		blackboardMemberNames:         blackboardMemberNames,
 	}
 
 	contextHandleType, err := luascript.NewHandleType("BehaviorContext", luascript.HandleTypeOptions{
@@ -1093,7 +1124,11 @@ func (compiled *compiledLuaBridge[B, E]) newBoundBridge(instance *luascript.VM, 
 				if err := invocation.accountHostCall(call); err != nil {
 					return nil, err
 				}
-				return invocation.returnSingle(invocation.buildBlackboardSnapshot()), nil
+				snapshot, err := invocation.buildBlackboardSnapshot(call)
+				if err != nil {
+					return nil, err
+				}
+				return invocation.returnSingle(snapshot), nil
 			}))
 			if compiled.hasWritableHostFields {
 				blackboardMethods["set"] = pinOnVM(pinVM, luascript.Func("blackboard.set", func(call *luascript.HostCall) ([]luascript.Value, error) {
@@ -1448,13 +1483,35 @@ func (invocation *luaInvocation[B, E]) blackboardField(name string) luascript.Va
 	return luascript.Nil()
 }
 
-func (invocation *luaInvocation[B, E]) buildBlackboardSnapshot() luascript.Value {
-	names := invocation.compiled.blackboardFieldNames
-	fields := make(map[string]luascript.Value, len(names))
-	for _, name := range names {
+func (invocation *luaInvocation[B, E]) buildBlackboardSnapshot(call *luascript.HostCall) (luascript.Value, error) {
+	bridge := invocation.bridge
+	fieldNames := invocation.compiled.blackboardFieldNames
+	methodNames := invocation.compiled.blackboardSnapshotMethodNames
+	fields := make(map[string]luascript.Value, len(fieldNames)+len(methodNames))
+	for _, name := range fieldNames {
+		if binding, isMethod := bridge.blackboardMethods[name]; isMethod && binding.isSnapshotEligible() {
+			continue
+		}
 		fields[name] = invocation.blackboardField(name)
 	}
-	return luascript.FrozenTable(fields)
+	if len(methodNames) > 0 {
+		previousHostCall := invocation.hostCall
+		offset := 0
+		if call != nil {
+			offset = len(call.Args())
+		}
+		for _, name := range methodNames {
+			binding := bridge.blackboardMethods[name]
+			invocation.hostCall = HostCall{raw: call, offset: offset}
+			value, err := binding.fn(&invocation.session, &invocation.hostCall)
+			invocation.hostCall = previousHostCall
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			fields[name] = value
+		}
+	}
+	return luascript.FrozenTable(fields), nil
 }
 
 func (compiled *compiledLuaBridge[B, E]) buildProbeContext(stateSchema *compiledMemorySchema) luascript.Value {
@@ -1492,7 +1549,7 @@ func (compiled *compiledLuaBridge[B, E]) buildProbeContext(stateSchema *compiled
 	})
 
 	probeBlackboardMap := make(map[string]luascript.Value, 4+len(compiled.blackboardFieldNames)+len(bridge.blackboardMethods))
-	probeSnapshotMap := make(map[string]luascript.Value, len(compiled.blackboardFieldNames))
+	probeSnapshotMap := make(map[string]luascript.Value, len(compiled.blackboardFieldNames)+len(compiled.blackboardSnapshotMethodNames))
 	if compiled.hasHostFields {
 		for _, name := range compiled.blackboardFieldNames {
 			if computed, isComputed := bridge.blackboardFields[name]; isComputed {
@@ -1504,6 +1561,9 @@ func (compiled *compiledLuaBridge[B, E]) buildProbeContext(stateSchema *compiled
 				probeSnapshotMap[name] = hostField.probe
 				probeBlackboardMap[name] = hostField.probe
 			}
+		}
+		for _, name := range compiled.blackboardSnapshotMethodNames {
+			probeSnapshotMap[name] = bridge.blackboardMethods[name].probe
 		}
 		probeSnapshot := luascript.FrozenTable(probeSnapshotMap)
 		probeBlackboardMap["read"] = luascript.Func("blackboard.read", func(call *luascript.HostCall) ([]luascript.Value, error) {
