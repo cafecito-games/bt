@@ -1639,6 +1639,420 @@ end
 	assert.Equal(t, uint64(44), faults[1].Owner)
 }
 
+func TestLuaBridgeBlackboardReadIncludesNullaryReadOnlyMethods(t *testing.T) {
+	t.Parallel()
+
+	var (
+		callOrder          []string
+		mutatingCalls      int
+		parameterizedCalls int
+		shadowedFieldCalls int
+		observedArgCount   = -1
+		observedFirstArg   luascript.Value
+	)
+
+	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
+	bridge.BlackboardField(
+		"computed_double",
+		bt.LuaFieldDoc{Name: "computed_double", Type: "int32"},
+		luascript.Int(0),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			return luascript.Int(int64(session.Blackboard().Waypoint * 2))
+		},
+	)
+	bridge.BlackboardField(
+		"shadowed",
+		bt.LuaFieldDoc{Name: "shadowed", Type: "string"},
+		luascript.String("from_field"),
+		func(*bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value {
+			shadowedFieldCalls++
+			return luascript.String("from_field")
+		},
+	)
+	bridge.BlackboardMethod(
+		"shadowed",
+		false,
+		bt.LuaFunctionDoc{Returns: "string"},
+		luascript.String("from_method"),
+		func(_ *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *bt.HostCall) (luascript.Value, error) {
+			callOrder = append(callOrder, "shadowed")
+			return luascript.String("from_method"), nil
+		},
+	)
+	bridge.BlackboardMethod(
+		"alpha_summary",
+		false,
+		bt.LuaFunctionDoc{Returns: "string"},
+		luascript.String("probe_summary"),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], call *bt.HostCall) (luascript.Value, error) {
+			callOrder = append(callOrder, "alpha_summary")
+			observedArgCount = len(call.Args())
+			observedFirstArg = call.Arg(0)
+			call.ChargeExecution(2500)
+			return luascript.String(fmt.Sprintf("wp=%d", session.Blackboard().Waypoint)), nil
+		},
+	)
+	bridge.BlackboardMethod(
+		"maybe_target",
+		false,
+		bt.LuaFunctionDoc{Returns: "string|nil"},
+		luascript.Nil(),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *bt.HostCall) (luascript.Value, error) {
+			callOrder = append(callOrder, "maybe_target")
+			if !session.Blackboard().Alerted {
+				return luascript.Nil(), nil
+			}
+			return luascript.String("intruder"), nil
+		},
+	)
+	bridge.BlackboardMethod(
+		"bump_waypoint",
+		true,
+		bt.LuaFunctionDoc{Returns: "int32"},
+		luascript.Int(0),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], _ *bt.HostCall) (luascript.Value, error) {
+			mutatingCalls++
+			session.Blackboard().Waypoint++
+			session.MarkBlackboardDirty()
+			return luascript.Int(int64(session.Blackboard().Waypoint)), nil
+		},
+	)
+	bridge.BlackboardMethod(
+		"waypoint_plus",
+		false,
+		bt.LuaFunctionDoc{
+			Parameters: []bt.LuaFunctionParamDoc{{Name: "delta", Type: "int32"}},
+			Returns:    "int32",
+		},
+		luascript.Int(0),
+		func(session *bt.LuaSession[ecsBlackboard, *ecsEnv], call *bt.HostCall) (luascript.Value, error) {
+			parameterizedCalls++
+			delta, err := call.ArgInt(0)
+			if err != nil {
+				return luascript.Nil(), err
+			}
+			return luascript.Int(int64(session.Blackboard().Waypoint) + delta), nil
+		},
+	)
+
+	registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+	leaf := bt.LuaLeafDescriptor{
+		Type:       "lua:read-nullary-methods",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx)
+	local initial = ctx.blackboard.read("extra", 123)
+	assert(initial.home_x == 7)
+	assert(initial.waypoint == 2)
+	assert(initial.computed_double == 4)
+	assert(initial.alpha_summary == "wp=2")
+	assert(initial.maybe_target == nil)
+	assert(initial.shadowed == "from_method")
+	assert(initial.bump_waypoint == nil)
+	assert(initial.waypoint_plus == nil)
+
+	-- Snapshot table must be frozen.
+	local ok = pcall(function()
+		initial.alpha_summary = "mutated"
+	end)
+	assert(not ok)
+
+	-- Stage writes via blackboard.set and a mutating method, then re-read.
+	assert(ctx.blackboard.set("alerted", true))
+	assert(ctx.blackboard.bump_waypoint() == 3)
+
+	local updated = ctx.blackboard.read()
+	assert(updated.waypoint == 3)
+	assert(updated.computed_double == 6)
+	assert(updated.alpha_summary == "wp=3")
+	assert(updated.maybe_target == "intruder")
+	assert(updated.shadowed == "from_method")
+	assert(updated.bump_waypoint == nil)
+	assert(updated.waypoint_plus == nil)
+	return "success"
+end
+`),
+	}
+
+	// Probe validation should succeed for a leaf reading a nullary method from the snapshot.
+	require.NoError(t, registry.ValidateLuaLeaf(bt.LuaLeafDescriptor{
+		Type:       "lua:probe-read-nullary",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx)
+	local snapshot = ctx.blackboard.read()
+	assert(snapshot.alpha_summary == "probe_summary")
+	assert(snapshot.shadowed == "from_method")
+	assert(snapshot.maybe_target == nil)
+	return "success"
+end
+`),
+	}))
+
+	treeJSON := []byte(`{"schema_version":1,"name":"read-nullary","root":{"type":"lua:read-nullary-methods"}}`)
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{"read-nullary.json": treeJSON},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+	)
+	require.NoError(t, err)
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+	blackboard := &bt.Blackboard[ecsBlackboard]{Data: ecsBlackboard{HomeX: 7, Waypoint: 2}}
+	status := set.MustBuild("read-nullary", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+		Number:     1,
+		Blackboard: blackboard,
+		Env:        &ecsEnv{},
+		Lua:        runtime,
+	})
+	require.Empty(t, runtime.Faults())
+	require.Equal(t, bt.Success, status)
+	assert.Equal(t, int32(3), blackboard.Data.Waypoint)
+	assert.True(t, blackboard.Data.Alerted)
+	assert.Zero(t, shadowedFieldCalls)
+	assert.Zero(t, parameterizedCalls)
+	assert.Equal(t, 1, mutatingCalls)
+	assert.Equal(t, 0, observedArgCount)
+	assert.True(t, observedFirstArg.IsNil())
+	assert.Equal(t, []string{
+		"alpha_summary", "maybe_target", "shadowed",
+		"alpha_summary", "maybe_target", "shadowed",
+	}, callOrder)
+	// Two snapshot calls each charged 2500 execution units from alpha_summary.
+	assert.GreaterOrEqual(t, runtime.TickExecutionUnitsUsed(), uint64(5000))
+}
+
+func TestLuaBridgeBlackboardReadOnlyNullaryMethodsVsNonSnapshotMethods(t *testing.T) {
+	t.Parallel()
+
+	t.Run("only nullary read-only method registers read", func(t *testing.T) {
+		t.Parallel()
+
+		bridge := bt.MustNewLuaBridge[bt.Empty, bt.Empty]()
+		bridge.BlackboardMethod(
+			"status_label",
+			false,
+			bt.LuaFunctionDoc{Returns: "string"},
+			luascript.String("idle"),
+			func(*bt.LuaSession[bt.Empty, bt.Empty], *bt.HostCall) (luascript.Value, error) {
+				return luascript.String("patrolling"), nil
+			},
+		)
+		registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+
+		spec, err := registry.LuaLeafAPIMetadata()
+		require.NoError(t, err)
+		queryNames := make(map[string]struct{}, len(spec.Queries))
+		for _, query := range spec.Queries {
+			queryNames[query.Name] = struct{}{}
+		}
+		assert.Contains(t, queryNames, "blackboard.read")
+		assert.Contains(t, queryNames, "blackboard.status_label")
+		assert.NotContains(t, queryNames, "blackboard.get")
+		assert.NotContains(t, queryNames, "blackboard.set")
+		assert.NotContains(t, queryNames, "blackboard.clear")
+
+		leaf := bt.LuaLeafDescriptor{
+			Type:       "lua:only-nullary-method",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`
+return function(ctx)
+	local snapshot = ctx.blackboard.read()
+	assert(snapshot.status_label == "patrolling")
+	assert(ctx.blackboard.get == nil)
+	assert(ctx.blackboard.set == nil)
+	assert(ctx.blackboard.clear == nil)
+	return "success"
+end
+`),
+		}
+		require.NoError(t, registry.ValidateLuaLeaf(bt.LuaLeafDescriptor{
+			Type:       "lua:only-nullary-probe",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`
+return function(ctx)
+	assert(ctx.blackboard.read().status_label == "idle")
+	return "success"
+end
+`),
+		}))
+		treeJSON := []byte(`{"schema_version":1,"name":"only-nullary","root":{"type":"lua:only-nullary-method"}}`)
+		set, err := registry.CompileTreeSet(
+			map[string][]byte{"only-nullary.json": treeJSON},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+		)
+		require.NoError(t, err)
+
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+		status := set.MustBuild("only-nullary", bt.Empty{}).Tick(&bt.Tick[bt.Empty, bt.Empty]{
+			Number:     1,
+			Blackboard: &bt.Blackboard[bt.Empty]{},
+			Lua:        runtime,
+		})
+		require.Empty(t, runtime.Faults())
+		assert.Equal(t, bt.Success, status)
+	})
+
+	t.Run("only mutating or parameterized methods keeps memory shortcuts", func(t *testing.T) {
+		t.Parallel()
+
+		bridge := bt.MustNewLuaBridge[bt.Empty, bt.Empty]()
+		bridge.BlackboardMethod(
+			"mutate_only",
+			true,
+			bt.LuaFunctionDoc{Returns: "bool"},
+			luascript.Bool(true),
+			func(*bt.LuaSession[bt.Empty, bt.Empty], *bt.HostCall) (luascript.Value, error) {
+				return luascript.Bool(true), nil
+			},
+		)
+		bridge.BlackboardMethod(
+			"lookup_key",
+			false,
+			bt.LuaFunctionDoc{
+				Parameters: []bt.LuaFunctionParamDoc{{Name: "key", Type: "string"}},
+				Returns:    "string",
+			},
+			luascript.String("probe"),
+			func(_ *bt.LuaSession[bt.Empty, bt.Empty], call *bt.HostCall) (luascript.Value, error) {
+				key, err := call.ArgString(0)
+				if err != nil {
+					return luascript.Nil(), err
+				}
+				return luascript.String(key), nil
+			},
+		)
+		registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+
+		spec, err := registry.LuaLeafAPIMetadata()
+		require.NoError(t, err)
+		queryNames := make(map[string]struct{}, len(spec.Queries))
+		for _, query := range spec.Queries {
+			queryNames[query.Name] = struct{}{}
+		}
+		assert.NotContains(t, queryNames, "blackboard.read")
+		assert.Contains(t, queryNames, "blackboard.get")
+		assert.Contains(t, queryNames, "blackboard.set")
+		assert.Contains(t, queryNames, "blackboard.clear")
+
+		leaf := bt.LuaLeafDescriptor{
+			Type:       "lua:no-snapshot-methods",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`
+return function(ctx)
+	assert(ctx.blackboard.read == nil)
+	assert(ctx.blackboard.set("flag", true))
+	assert(ctx.blackboard.get("flag") == true)
+	assert(ctx.blackboard.clear("flag"))
+	assert(ctx.blackboard.get("flag") == nil)
+	assert(ctx.blackboard.mutate_only() == true)
+	assert(ctx.blackboard.lookup_key("abc") == "abc")
+	return "success"
+end
+`),
+		}
+		treeJSON := []byte(`{
+			"schema_version": 1,
+			"name": "no-snapshot-methods",
+			"shared_blackboard_keys": [{"name": "flag", "type": "bool"}],
+			"root": {"type": "lua:no-snapshot-methods"}
+		}`)
+		set, err := registry.CompileTreeSet(
+			map[string][]byte{"no-snapshot-methods.json": treeJSON},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+		)
+		require.NoError(t, err)
+
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+		status := set.MustBuild("no-snapshot-methods", bt.Empty{}).Tick(&bt.Tick[bt.Empty, bt.Empty]{
+			Number:     1,
+			Blackboard: &bt.Blackboard[bt.Empty]{},
+			Lua:        runtime,
+		})
+		require.Empty(t, runtime.Faults())
+		assert.Equal(t, bt.Success, status)
+	})
+}
+
+func TestLuaBridgeBlackboardReadPropagatesMethodErrorAndRollsBack(t *testing.T) {
+	t.Parallel()
+
+	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
+	bridge.BlackboardMethod(
+		"failing_reader",
+		false,
+		bt.LuaFunctionDoc{Returns: "string"},
+		luascript.String("ok"),
+		func(*bt.LuaSession[ecsBlackboard, *ecsEnv], *bt.HostCall) (luascript.Value, error) {
+			return luascript.Nil(), fmt.Errorf("snapshot reader boom")
+		},
+	)
+	registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+
+	caughtLeaf := bt.LuaLeafDescriptor{
+		Type:       "lua:read-error-caught",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx)
+	local ok, message = pcall(ctx.blackboard.read)
+	assert(not ok)
+	assert(string.find(tostring(message), "snapshot reader boom", 1, true) ~= nil)
+	assert(ctx.blackboard.set("waypoint", 9))
+	return "success"
+end
+`),
+	}
+	uncaughtLeaf := bt.LuaLeafDescriptor{
+		Type:       "lua:read-error-uncaught",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx)
+	assert(ctx.blackboard.set("waypoint", 99))
+	ctx.blackboard.read()
+	return "success"
+end
+`),
+	}
+
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{
+			"caught.json":   []byte(`{"schema_version":1,"name":"caught","root":{"type":"lua:read-error-caught"}}`),
+			"uncaught.json": []byte(`{"schema_version":1,"name":"uncaught","root":{"type":"lua:read-error-uncaught"}}`),
+		},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{caughtLeaf, uncaughtLeaf}},
+	)
+	require.NoError(t, err)
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+
+	blackboard := &bt.Blackboard[ecsBlackboard]{Data: ecsBlackboard{Waypoint: 1}}
+	status := set.MustBuild("caught", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+		Number:     1,
+		Blackboard: blackboard,
+		Env:        &ecsEnv{},
+		Lua:        runtime,
+	})
+	require.Empty(t, runtime.Faults())
+	require.Equal(t, bt.Success, status)
+	assert.Equal(t, int32(9), blackboard.Data.Waypoint)
+
+	status = set.MustBuild("uncaught", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+		Number:     2,
+		Blackboard: blackboard,
+		Env:        &ecsEnv{},
+		Lua:        runtime,
+	})
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, runtime.Faults(), 1)
+	assert.Equal(t, bt.LuaFaultRuntimeError, runtime.Faults()[0].Reason)
+	assert.Contains(t, runtime.Faults()[0].Detail, "snapshot reader boom")
+	// Staged write to waypoint=99 must be rolled back.
+	assert.Equal(t, int32(9), blackboard.Data.Waypoint)
+}
+
 func BenchmarkLuaLeafTick(b *testing.B) {
 	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
 	bridge.Field(

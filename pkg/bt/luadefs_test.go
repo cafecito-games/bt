@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cafecito-games/luascript/pkg/luascript"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -360,4 +361,68 @@ func TestRenderLuaDefinitionsRejectsInvalidClass(t *testing.T) {
 	}, bt.LuaDefinitionsOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Not An Identifier")
+}
+
+func TestRegistryLuaDefinitionsBlackboardReadWithNullaryMethods(t *testing.T) {
+	t.Parallel()
+
+	t.Run("only nullary read-only method documents read", func(t *testing.T) {
+		t.Parallel()
+
+		bridge := bt.MustNewLuaBridge[bt.Empty, bt.Empty]()
+		bridge.BlackboardMethod(
+			"status_label",
+			false,
+			bt.LuaFunctionDoc{Returns: "string"},
+			luascript.String("idle"),
+			func(*bt.LuaSession[bt.Empty, bt.Empty], *bt.HostCall) (luascript.Value, error) {
+				return luascript.String("idle"), nil
+			},
+		)
+		registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+
+		rendered, err := registry.LuaDefinitions(bt.LuaDefinitionsOptions{})
+		require.NoError(t, err)
+		definitions := string(rendered)
+
+		assert.Contains(t, definitions, "---@field read fun(): table")
+		assert.Contains(t, definitions, "read-only zero-argument blackboard method")
+		assert.Contains(t, definitions, "---@field status_label fun(): string")
+		assert.NotContains(t, definitions, "shortcut for ctx.blackboard.custom")
+	})
+
+	t.Run("only mutating or parameterized methods omit read", func(t *testing.T) {
+		t.Parallel()
+
+		bridge := bt.MustNewLuaBridge[bt.Empty, bt.Empty]()
+		bridge.BlackboardMethod(
+			"mutate_only",
+			true,
+			bt.LuaFunctionDoc{Returns: "bool"},
+			luascript.Bool(true),
+			func(*bt.LuaSession[bt.Empty, bt.Empty], *bt.HostCall) (luascript.Value, error) {
+				return luascript.Bool(true), nil
+			},
+		)
+		bridge.BlackboardMethod(
+			"lookup_key",
+			false,
+			bt.LuaFunctionDoc{
+				Parameters: []bt.LuaFunctionParamDoc{{Name: "key", Type: "string"}},
+				Returns:    "string",
+			},
+			luascript.String(""),
+			func(*bt.LuaSession[bt.Empty, bt.Empty], *bt.HostCall) (luascript.Value, error) {
+				return luascript.String(""), nil
+			},
+		)
+		registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]().SetLuaBridge(bridge)
+
+		rendered, err := registry.LuaDefinitions(bt.LuaDefinitionsOptions{})
+		require.NoError(t, err)
+		definitions := string(rendered)
+
+		assert.NotContains(t, definitions, "---@field read fun(): table")
+		assert.Contains(t, definitions, "shortcut for ctx.blackboard.custom")
+	})
 }

@@ -18,7 +18,7 @@
 ---@field custom BT.BlackboardCustom # Tree-shared host-owned typed memory declared by the tree's shared_blackboard_keys.
 ---@field leader_ref string # LeaderRef is the entity the squad is currently rallying to.
 ---@field raise_alert fun(): integer # RaiseAlert records that the acting entity saw something worth sharing, and reports the squad's alert count including this one.
----@field read fun(): table # Returns a fresh frozen table of every host blackboard field, reflecting writes staged earlier in this invocation.
+---@field read fun(): table # Returns a fresh frozen table of every host blackboard field and read-only zero-argument blackboard method, reflecting writes staged earlier in this invocation.
 
 ---@class BT.BlackboardCustom
 ---@field clear fun(key: string): boolean # Stages clearing key in tree-shared script memory; returns false on an undeclared key.
