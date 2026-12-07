@@ -237,6 +237,17 @@ func emitRecordProjection(buffer *bytes.Buffer, record Record, helpers map[strin
 	fmt.Fprintf(buffer, "\t\tif index < 1 || index > int64(len(records)) {\n")
 	fmt.Fprintf(buffer, "\t\t\treturn luascript.Nil(), nil\n\t\t}\n")
 	fmt.Fprintf(buffer, "\t\treturn call.NewHandle(%s, &records[index-1]), nil\n\t},\n", handleType)
+	fmt.Fprintf(buffer, "\tIterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {\n")
+	fmt.Fprintf(buffer, "\t\trecords, _ := call.Receiver().([]%s)\n", record.GoName)
+	fmt.Fprintf(buffer, "\t\tindex := int64(1)\n")
+	fmt.Fprintf(buffer, "\t\tif !previousKey.IsNil() {\n")
+	fmt.Fprintf(buffer, "\t\t\tprevious, isInt := previousKey.AsInt()\n")
+	fmt.Fprintf(buffer, "\t\t\tif !isInt || previous < 1 || previous >= int64(len(records)) {\n")
+	fmt.Fprintf(buffer, "\t\t\t\treturn luascript.Nil(), luascript.Nil(), nil\n\t\t\t}\n")
+	fmt.Fprintf(buffer, "\t\t\tindex = previous + 1\n\t\t}\n")
+	fmt.Fprintf(buffer, "\t\tif index > int64(len(records)) {\n")
+	fmt.Fprintf(buffer, "\t\t\treturn luascript.Nil(), luascript.Nil(), nil\n\t\t}\n")
+	fmt.Fprintf(buffer, "\t\treturn luascript.Int(index), call.NewHandle(%s, &records[index-1]), nil\n\t},\n", handleType)
 	fmt.Fprintf(buffer, "})\n\n")
 	return nil
 }
