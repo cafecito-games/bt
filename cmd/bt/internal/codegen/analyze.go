@@ -200,32 +200,86 @@ func staleResolverTransition(message string, groupsByRegistrar map[string]Group)
 		if !hasSplit {
 			return false
 		}
-		newReturn, oldReturn := resolverReturnTransition(group)
-		return strings.HasPrefix(actual, "type func(") &&
-			strings.Contains(actual, ".LuaSession[") &&
-			strings.Contains(actual, ") "+newReturn+" of ") &&
-			strings.HasPrefix(expected, "func(") &&
-			strings.Contains(expected, ".LuaSession[") &&
-			strings.HasSuffix(expected, ") "+oldReturn)
+		actualSig, _, hasOf := strings.Cut(strings.TrimPrefix(actual, "type "), " of ")
+		expectedSig, _, hasFor := strings.Cut(expected, " for ")
+		if !hasOf || !hasFor || !strings.HasPrefix(actual, "type ") {
+			return false
+		}
+		return matchingResolverTransition(actualSig, expectedSig, group)
 	}
 	if prefix, name, found := strings.Cut(message, " value in argument to "); found {
 		group, known := groupsByRegistrar[name]
 		if !known {
 			return false
 		}
-		actual, expected, hasSplit := strings.Cut(prefix, ") as ")
+		actual, expectedSig, hasSplit := strings.Cut(prefix, ") as ")
 		if !hasSplit {
 			return false
 		}
-		newReturn, oldReturn := resolverReturnTransition(group)
-		return strings.Contains(actual, "(value of type func(") &&
-			strings.Contains(actual, ".LuaSession[") &&
-			strings.HasSuffix(actual, ") "+newReturn) &&
-			strings.HasPrefix(expected, "func(") &&
-			strings.Contains(expected, ".LuaSession[") &&
-			strings.HasSuffix(expected, ") "+oldReturn)
+		_, actualSig, hasValueType := strings.Cut(actual, "(value of type ")
+		if !hasValueType {
+			return false
+		}
+		return matchingResolverTransition(actualSig, expectedSig, group)
 	}
 	return false
+}
+
+// matchingResolverTransition reports whether actualSig and expectedSig accept
+// the exact same *LuaSession parameter type and differ only by the group's
+// pointer-vs-value return transition.
+func matchingResolverTransition(actualSig, expectedSig string, group Group) bool {
+	newReturn, oldReturn := resolverReturnTransition(group)
+	actualParam, actualOK := resolverSessionParamType(actualSig, newReturn)
+	expectedParam, expectedOK := resolverSessionParamType(expectedSig, oldReturn)
+	return actualOK && expectedOK && actualParam == expectedParam
+}
+
+// resolverSessionParamType extracts the normalized *LuaSession[...] parameter
+// type from a signature of the form "func([name ]*<pkg>.LuaSession[B, E]) <ret>".
+func resolverSessionParamType(signature, expectedReturn string) (string, bool) {
+	body, hasFunc := strings.CutPrefix(signature, "func(")
+	if !hasFunc {
+		return "", false
+	}
+	param, hasReturn := strings.CutSuffix(body, ") "+expectedReturn)
+	if !hasReturn || param == "" {
+		return "", false
+	}
+	if !strings.HasPrefix(param, "*") {
+		name, typePart, hasSpace := strings.Cut(param, " ")
+		if !hasSpace || name == "" || strings.ContainsAny(name, "*[](),") {
+			return "", false
+		}
+		param = typePart
+	}
+	if !strings.HasPrefix(param, "*") || !strings.HasSuffix(param, "]") {
+		return "", false
+	}
+	openIndex := strings.Index(param, ".LuaSession[")
+	if openIndex < 0 {
+		return "", false
+	}
+	bracketStart := openIndex + len(".LuaSession")
+	depth := 0
+	for index := bracketStart; index < len(param); index++ {
+		switch param[index] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 && index != len(param)-1 {
+				return "", false
+			}
+			if depth < 0 {
+				return "", false
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+	return param, true
 }
 
 func resolverReturnTransition(group Group) (newReturn, oldReturn string) {

@@ -470,6 +470,20 @@ func TestStaleResolverTransitionMatchesOnlyPointerValueSwitch(t *testing.T) {
 		"cannot use 42 (untyped int constant) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
 		groups,
 	))
+	// Mismatched LuaSession type parameters must still fail closed even when the
+	// return type matches the pointer/value transition.
+	assert.False(t, staleResolverTransition(
+		"in call to RegisterFields, type func(*bt.LuaSession[OtherTown, *World]) Fields of NewFields does not match inferred type func(*bt.LuaSession[Town, *World]) *Fields for func(*bt.LuaSession[B, E]) *Fields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use NewFields (value of type func(*bt.LuaSession[OtherTown, *World]) Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use NewFields (value of type func(*bt.LuaSession[Town, *World], int) Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
 }
 
 func TestAnalyzeRejectsUnrelatedResolverErrorAtRegistrarCall(t *testing.T) {
