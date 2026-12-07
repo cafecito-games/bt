@@ -17,6 +17,17 @@ var nameDirective = regexp.MustCompile(`(?m)^\s*//?\s*bt:name\s+([a-z][a-z0-9_]*
 // that becomes hover documentation.
 var directiveLine = regexp.MustCompile(`(?m)\s*\bbt:[a-z]+\s+\S+`)
 
+// classDirective is the escape hatch for a record's Lua class name, for hosts
+// whose Go type name and designer-facing class name want to differ. The value
+// is captured loosely and validated separately, so a malformed override is
+// refused by name rather than silently read as no override at all.
+var classDirective = regexp.MustCompile(`\bbt:class\s+(\S+)`)
+
+// luaClassPattern bounds a //bt:class override to the same plain identifier the
+// renderer accepts, so the generator refuses a name that would only fail later
+// at render time with no Go declaration to point at.
+var luaClassPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
+
 // parseNameDirective reads a //bt:name override out of a doc comment.
 func parseNameDirective(doc string) (string, bool) {
 	match := nameDirective.FindStringSubmatch(doc)
@@ -27,6 +38,17 @@ func parseNameDirective(doc string) (string, bool) {
 			return "", false
 		}
 		return inline[1], true
+	}
+	return match[1], true
+}
+
+// parseClassDirective reads a //bt:class override out of a doc comment. The
+// captured value is returned unvalidated; callers check it against
+// luaClassPattern so the error can name the Go type that declared it.
+func parseClassDirective(doc string) (string, bool) {
+	match := classDirective.FindStringSubmatch(doc)
+	if match == nil {
+		return "", false
 	}
 	return match[1], true
 }

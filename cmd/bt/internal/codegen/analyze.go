@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -114,11 +115,17 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 		recordSeen:  map[string]bool{},
 		enumSeen:    map[string]bool{},
 
+		recordClasses: map[string]string{},
+		classOwners:   map[string]string{},
+
 		methodEnvTypes:        map[string]types.Type{},
 		methodBlackboardTypes: map[string]types.Type{},
 		imports:               map[string]struct{}{},
 	}
 	if err := analyzer.run(); err != nil {
+		return nil, err
+	}
+	if err := analyzer.checkClassDirectives(); err != nil {
 		return nil, err
 	}
 	// Checked after analysis: whether an error matters depends on what this run
@@ -211,6 +218,12 @@ type analyzer struct {
 	docs        map[string]string
 	recordSeen  map[string]bool
 	enumSeen    map[string]bool
+	// recordClasses maps each projected record's Go type name to the Lua class
+	// name it renders as, so a type reached again resolves to the same class.
+	recordClasses map[string]string
+	// classOwners maps each claimed Lua class name back to the Go type that
+	// claimed it, so two types cannot quietly merge into one class.
+	classOwners map[string]string
 	// methodEnvTypes records the environment each staging method pins, keyed by
 	// "<Group>.<Method>", so a group can reject methods that disagree.
 	methodEnvTypes map[string]types.Type
@@ -704,10 +717,11 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 			return Type{}, err
 		}
 		return Type{
-			API:     "list<" + element.API + ">",
-			GoName:  "[]" + element.GoName,
-			Record:  element.Record,
-			Element: &element,
+			API:         "list<" + element.API + ">",
+			GoName:      "[]" + element.GoName,
+			Record:      element.Record,
+			RecordClass: element.RecordClass,
+			Element:     &element,
 		}, nil
 	}
 
@@ -745,7 +759,8 @@ func (a *analyzer) resolveType(goType types.Type, context string) (Type, error) 
 		if err := a.registerRecord(named, underlying); err != nil {
 			return Type{}, err
 		}
-		return Type{API: "table", GoName: named.Obj().Name(), Record: named.Obj().Name()}, nil
+		name := named.Obj().Name()
+		return Type{API: "table", GoName: name, Record: name, RecordClass: a.recordClasses[name]}, nil
 	default:
 		return Type{}, a.unsupportedType(goType, context)
 	}
@@ -784,7 +799,12 @@ func (a *analyzer) registerRecord(named *types.Named, structType *types.Struct) 
 	}
 	a.recordSeen[name] = true
 
-	record := Record{GoName: name, Description: flattenDoc(a.docs[name])}
+	doc := a.docs[name]
+	class, err := a.claimRecordClass(name, doc)
+	if err != nil {
+		return err
+	}
+	record := Record{GoName: name, Class: class, Description: flattenDoc(stripDirectives(doc))}
 	for field := range structType.Fields() {
 		if !field.Exported() {
 			continue
@@ -809,6 +829,109 @@ func (a *analyzer) registerRecord(named *types.Named, structType *types.Struct) 
 	}
 	a.surface.Records = append(a.surface.Records, record)
 	return nil
+}
+
+// claimRecordClass resolves the Lua class name a record renders as, honouring a
+// //bt:class override, and records which Go type claimed it.
+//
+// The override exists because a host's Go type name and the class name its
+// designers read are not always the same thing: a projection named LuaTarget in
+// Go to distinguish it from a domain type reads better as BT.Target in the
+// editor.
+func (a *analyzer) claimRecordClass(goName string, doc string) (string, error) {
+	class := goName
+	if override, hasOverride := parseClassDirective(doc); hasOverride {
+		if !luaClassPattern.MatchString(override) {
+			return "", fmt.Errorf(
+				"bt codegen: %s declares //bt:class %q, which must match %s; the renderer accepts "+
+					"only a plain identifier as a class name",
+				goName, override, luaClassPattern,
+			)
+		}
+		class = override
+	}
+	if owner, claimed := a.classOwners[class]; claimed {
+		return "", fmt.Errorf(
+			"bt codegen: %s and %s both render as Lua class %s; two records cannot share a class, "+
+				"since merging them would produce a type whose fields depend on traversal order",
+			owner, goName, class,
+		)
+	}
+	a.classOwners[class] = goName
+	a.recordClasses[goName] = class
+	return class, nil
+}
+
+// checkClassDirectives refuses the two //bt:class mistakes that only surface
+// once the whole package is known: a directive on a declaration the surface
+// never projects as a record, and a class that collides with the alias a
+// parameter enum renders as.
+func (a *analyzer) checkClassDirectives() error {
+	scope := a.pkg.Types.Scope()
+	for _, name := range scope.Names() {
+		if _, isType := scope.Lookup(name).(*types.TypeName); !isType {
+			continue
+		}
+		if a.recordSeen[name] {
+			continue
+		}
+		override, hasOverride := parseClassDirective(a.docs[name])
+		if !hasOverride {
+			continue
+		}
+		return fmt.Errorf(
+			"bt codegen: %s declares //bt:class %s, but the surface does not project it as a record; "+
+				"the directive names the Lua class of a struct reached from a member's parameters or result",
+			name, override,
+		)
+	}
+
+	enumAliases := make(map[string]string, len(a.surface.Enums))
+	for _, enum := range a.surface.Enums {
+		enumAliases[enumAliasName(enum.LuaName)] = enum.GoName
+	}
+	for _, record := range a.surface.Records {
+		if enumGoName, collides := enumAliases[record.Class]; collides {
+			return fmt.Errorf(
+				"bt codegen: record %s renders as Lua class %s, which is already the alias for enum %s; "+
+					"give one of them a different name",
+				record.GoName, record.Class, enumGoName,
+			)
+		}
+	}
+	return nil
+}
+
+// enumAliasName mirrors how the renderer names a parameter enum's alias, which
+// is the one other thing that can occupy a class name in the namespace: each
+// run of letters in the enum's Lua name is title-cased, so "target_kind"
+// becomes "TargetKind".
+func enumAliasName(luaName string) string {
+	var builder strings.Builder
+	for part := range strings.SplitSeq(strings.ReplaceAll(luaName, ".", "_"), "_") {
+		builder.WriteString(titleCaseWord(part))
+	}
+	return builder.String()
+}
+
+// titleCaseWord uppercases the first letter of each run of letters and
+// lowercases the rest, as the renderer does, so "last_seen_x" yields
+// "LastSeenX".
+func titleCaseWord(word string) string {
+	runes := []rune(word)
+	previousWasLetter := false
+	for index, letter := range runes {
+		switch {
+		case !unicode.IsLetter(letter):
+			previousWasLetter = false
+		case previousWasLetter:
+			runes[index] = unicode.ToLower(letter)
+		default:
+			runes[index] = unicode.ToUpper(letter)
+			previousWasLetter = true
+		}
+	}
+	return string(runes)
 }
 
 // registerEnum collects the package-scope constants of a named string type,

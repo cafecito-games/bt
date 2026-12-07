@@ -231,7 +231,8 @@ func fieldDocExpression(field RecordField) string {
 	literal := fmt.Sprintf("{Name: %q, Type: %q, Nullable: %t, Description: %q",
 		field.LuaName, field.Type.API, field.Type.Nullable, field.Description)
 	if field.Type.Record != "" {
-		literal += fmt.Sprintf(", Class: %q, Fields: %sFields()", field.Type.Record, lowerFirst(field.Type.Record))
+		literal += fmt.Sprintf(", Class: %q, Fields: %sFields()",
+			field.Type.RecordClass, lowerFirst(field.Type.Record))
 	}
 	return literal + "}"
 }
@@ -347,7 +348,7 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 				}
 				if parameter.Type.Record != "" {
 					fmt.Fprintf(buffer, ", Class: %q, Fields: %sFields()",
-						parameter.Type.Record, lowerFirst(parameter.Type.Record))
+						parameter.Type.RecordClass, lowerFirst(parameter.Type.Record))
 				}
 				fmt.Fprintf(buffer, "},\n")
 			}
@@ -358,7 +359,7 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 			fmt.Fprintf(buffer, "\t\tNullable: true,\n")
 		}
 		if member.Return.Type.Record != "" {
-			fmt.Fprintf(buffer, "\t\tReturnClass: %q,\n", member.Return.Type.Record)
+			fmt.Fprintf(buffer, "\t\tReturnClass: %q,\n", member.Return.Type.RecordClass)
 			fmt.Fprintf(buffer, "\t\tReturnFields: %sFields(),\n", lowerFirst(member.Return.Type.Record))
 		}
 		fmt.Fprintf(buffer, "\t\tDescription: %q,\n\t}, %s,\n", member.Description, probe)
