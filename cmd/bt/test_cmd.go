@@ -35,7 +35,7 @@ type testTickSpec struct {
 	ExpectStatus       string            `json:"expect_status"`
 	ExpectActiveLabels []string          `json:"expect_active_labels,omitempty"`
 	ExpectActivePaths  []string          `json:"expect_active_paths,omitempty"`
-	ExpectEvents       []emittedEvent    `json:"expect_events,omitempty"`
+	ExpectEvents       []bt.Event        `json:"expect_events,omitempty"`
 	ExpectBlackboard   map[string]any    `json:"expect_blackboard,omitempty"`
 	ExpectFaultReasons []string          `json:"expect_fault_reasons,omitempty"`
 	ExpectNodeState    map[string]any    `json:"expect_node_state,omitempty"`
@@ -406,7 +406,7 @@ func runSingleTestCase(
 	return result, treeName, nil
 }
 
-func eventsEqual(expected, actual []emittedEvent) bool {
+func eventsEqual(expected, actual []bt.Event) bool {
 	if len(expected) != len(actual) {
 		return false
 	}

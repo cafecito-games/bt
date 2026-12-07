@@ -115,6 +115,28 @@ bridge.Action(
 `StageIntent` is the important part: the mutation is queued, not applied. It
 lands only if the leaf returns `running` or `success`.
 
+Events are the one channel the engine owns rather than leaving to each host.
+Register a sink and `ctx.emit(name, payload)` appears on `ctx` with fixed
+semantics: the engine validates the name, converts the payload, and stages the
+event so it reaches your sink in emission order only on `running` or `success`:
+
+```go
+bridge.WithEventSink(func(env *WorldEnv, event bt.Event) {
+    env.Events = append(env.Events, event)
+})
+```
+
+`bt.Event` carries the name and a JSON-compatible payload (`nil`, `bool`,
+`int64`, `float64`, `string`, `[]any`, or `map[string]any`). A name must be
+non-empty valid UTF-8 of at most 64 bytes, and a payload may nest at most 16
+levels; anything else makes `ctx.emit` return `false` without staging. Because
+the rules live in the engine, `expect_events` in a `bt test` fixture means the
+same thing in your host as it does in the CLI. Without a sink there is no
+`ctx.emit`, and `emit` is reserved on `ctx` either way.
+
+Host actions can name their own channels through `bt.LuaActionDoc.Channel`;
+`bt describe --json` lists every channel with the actions that stage onto it.
+
 ### 4. Compile and tick
 
 ```go
@@ -236,7 +258,7 @@ editor. See [Editor tooling](#editor-tooling) below.
 | `ctx.blackboard.set(name, value)` | Writes a non-`readonly` host field, type- and size-checked. |
 | `ctx.blackboard.custom` | Tree-shared typed memory (`get` / `set` / `clear`). |
 | `ctx.state` | Per-node-instance private memory, keyed by the node's position in the tree. |
-| `ctx.emit(name, payload)` | Stages an event on the `events` channel. |
+| `ctx.emit(name, payload)` | Stages an event on the engine-owned `events` channel, when the host registered a sink. |
 | your fields, queries, actions | Whatever the bridge registered. |
 
 `ctx`, `ctx.blackboard`, and `ctx.state` are frozen proxies: assignment raises,
@@ -494,8 +516,9 @@ summary: 2 passed, 0 failed
 ### `bt describe` — the machine-readable contract
 
 `bt describe --json` dumps the schema version, built-in node types, parameter
-kinds, memory value types, context fields, host queries and actions, every Lua
-limit, the commit semantics table, and the full list of fault reasons. Point a
+kinds, memory value types, context fields, host queries and actions, the named
+side-effect channels those actions stage onto, every Lua limit, the commit
+semantics table, and the full list of fault reasons. Point a
 code generator or an AI agent at it rather than hardcoding the surface.
 
 `bt describe --definitions` renders the same contract as Lua Language Server

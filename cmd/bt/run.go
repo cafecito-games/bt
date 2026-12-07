@@ -22,7 +22,7 @@ type tickRunResult struct {
 	Tick       int64                     `json:"tick"`
 	Status     string                    `json:"status"`
 	Trace      []traceEntry              `json:"trace"`
-	Events     []emittedEvent            `json:"events,omitempty"`
+	Events     []bt.Event                `json:"events,omitempty"`
 	Blackboard map[string]any            `json:"blackboard,omitempty"`
 	NodeState  map[string]map[string]any `json:"node_state,omitempty"`
 	Faults     []bt.LuaFault             `json:"faults,omitempty"`

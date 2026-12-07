@@ -27,14 +27,9 @@ type diagnostic struct {
 	Message string `json:"message"`
 }
 
-type emittedEvent struct {
-	Name    string `json:"name"`
-	Payload any    `json:"payload,omitempty"`
-}
-
 type cliEnv struct {
 	input  luascript.Value
-	events []emittedEvent
+	events []bt.Event
 }
 
 func newCLIRegistry(allowDynamicMemory bool) (*bt.Registry[bt.Empty, *cliEnv, bt.Empty], error) {
@@ -60,44 +55,12 @@ func newCLIRegistry(allowDynamicMemory bool) (*bt.Registry[bt.Empty, *cliEnv, bt
 			return session.Env().input
 		},
 	)
-	bridge.Action(
-		"emit",
-		bt.LuaActionDoc{
-			Name:    "emit",
-			Channel: "events",
-			Parameters: []bt.LuaFunctionParamDoc{
-				{Name: "name", Type: "string", Description: "Non-empty event name (at most 64 bytes)."},
-				{Name: "payload", Type: "any", Optional: true, Description: "Optional JSON-compatible scalar, list, or table payload."},
-			},
-			Returns:     "bool",
-			Description: "Stages an event emitted if the leaf returns running or success; discarded on failure or fault.",
-		},
-		luascript.Bool(false),
-		func(session *bt.LuaSession[bt.Empty, *cliEnv], call *bt.HostCall) (luascript.Value, error) {
-			name, argErr := call.ArgString(0)
-			if argErr != nil || name == "" || len(name) > bt.MaxMemoryStringBytes {
-				return luascript.Bool(false), nil
-			}
-			var payload any
-			if rawPayload := call.Arg(1); !rawPayload.IsNil() {
-				converted, ok := luaValueToJSON(rawPayload)
-				if !ok {
-					return luascript.Bool(false), nil
-				}
-				payload = converted
-			}
-			session.StageIntent(func(env *cliEnv) {
-				if env == nil {
-					return
-				}
-				env.events = append(env.events, emittedEvent{
-					Name:    name,
-					Payload: payload,
-				})
-			})
-			return luascript.Bool(true), nil
-		},
-	)
+	bridge.WithEventSink(func(env *cliEnv, event bt.Event) {
+		if env == nil {
+			return
+		}
+		env.events = append(env.events, event)
+	})
 	registry := bt.NewRegistry[bt.Empty, *cliEnv, bt.Empty]()
 	registry.SetLuaBridge(bridge)
 	return registry, nil
@@ -206,52 +169,6 @@ func jsonToLuaValue(raw any) (luascript.Value, error) {
 		return luascript.FrozenTable(fields), nil
 	default:
 		return luascript.Nil(), fmt.Errorf("unsupported JSON value %T", raw)
-	}
-}
-
-func luaValueToJSON(value luascript.Value) (any, bool) {
-	switch value.Kind() {
-	case luascript.KindNil:
-		return nil, true
-	case luascript.KindBool:
-		flag, _ := value.AsBool()
-		return flag, true
-	case luascript.KindInt:
-		number, _ := value.AsInt()
-		return number, true
-	case luascript.KindFloat:
-		number, _ := value.AsFloat()
-		if math.IsNaN(number) || math.IsInf(number, 0) {
-			return nil, false
-		}
-		return number, true
-	case luascript.KindString:
-		text, _ := value.AsString()
-		return text, true
-	case luascript.KindList:
-		items, _ := value.AsList()
-		out := make([]any, len(items))
-		for index, item := range items {
-			converted, ok := luaValueToJSON(item)
-			if !ok {
-				return nil, false
-			}
-			out[index] = converted
-		}
-		return out, true
-	case luascript.KindTable:
-		fields, _ := value.AsTable()
-		out := make(map[string]any, len(fields))
-		for key, item := range fields {
-			converted, ok := luaValueToJSON(item)
-			if !ok {
-				return nil, false
-			}
-			out[key] = converted
-		}
-		return out, true
-	default:
-		return nil, false
 	}
 }
 
