@@ -535,6 +535,34 @@ and hover docs.
 | [`examples/guard`](examples/guard) | Native Go nodes, a struct-backed ECS blackboard, a custom Lua bridge, and build-time parameter binding. |
 | [`examples/sentry`](examples/sentry) | A CLI-only tree: shared blackboard keys, two typed Lua leaves, a scenario fixture, and a `lua-language-server` workspace. |
 | [`examples/codegen`](examples/codegen) | The generated path: a host surface declared as plain Go, with `bt codegen` producing the bridge and the editor types. |
+| [`examples/swarm`](examples/swarm) | A town of behavior trees under load: tree documents with `bind`, `include_when`, and an `Overlay` tier, a custom memory value type, and a report of what ticking it costs in time, allocations, and Lua budget. |
+
+### Measuring a population
+
+[`examples/swarm`](examples/swarm) exists to answer what the engine costs at
+population scale. It builds a town of five archetypes -- native-only, cheap
+Lua, per-node state, record handles, and a commander writing tree-shared typed
+memory -- ticks it single-threaded and deterministically, and reports each
+phase separately, so the one-time compile and build costs never hide inside the
+per-tick numbers.
+
+```sh
+go run ./examples/swarm                        # 2000 entities, 600 ticks
+go run ./examples/swarm --only guard           # isolate one archetype
+go run ./examples/swarm --cpuprofile cpu.out   # also --memprofile, --trace
+task bench                                     # per-archetype and per-phase benchmarks
+```
+
+Two things it is built to make visible. First, the gap between the two leaf
+kinds: a native node ticks in nanoseconds and allocates nothing, while entering
+a Lua leaf is a flat per-invocation charge that does not amortize across a tick,
+so what bounds a frame is how many Lua leaves it invokes rather than how much
+work each one does. Second, that `TickExecutionUnitBudget` and
+`TickMemoryByteBudget` are aggregates held by the `LuaRuntime`: one runtime
+ticking a whole population spends them across every entity, not per tree, so a
+host ticking thousands of entities through one runtime sizes them for the
+population. The example does, and `--default-lua-limits` reproduces what
+happens when it does not.
 
 ## Development
 

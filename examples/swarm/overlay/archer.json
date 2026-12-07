@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "name": "archer",
+  "comment": "Veteran tier: shadows the base archer with a longer reach and a scouting fallback.",
+  "root": {
+    "type": "Selector",
+    "children": [
+      {
+        "type": "Sequence",
+        "label": "engage",
+        "children": [
+          {
+            "type": "ThreatAbove",
+            "label": "alarmed",
+            "bind": {
+              "level": "vigilance"
+            }
+          },
+          {
+            "type": "lua:volley",
+            "label": "volley",
+            "params": {
+              "range": 9
+            }
+          }
+        ]
+      },
+      {
+        "type": "lua:track",
+        "label": "track",
+        "params": {
+          "sweep_at": 9
+        }
+      },
+      {
+        "type": "HoldPosition",
+        "label": "hold"
+      }
+    ]
+  }
+}

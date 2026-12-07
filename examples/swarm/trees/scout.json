@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "scout",
+  "comment": "Carries the per-node-state and charged-sweep Lua leaf.",
+  "root": {
+    "type": "Selector",
+    "children": [
+      {
+        "type": "lua:track",
+        "label": "track",
+        "params": {
+          "sweep_at": 6
+        }
+      },
+      {
+        "type": "Patrol",
+        "label": "patrol",
+        "bind": {
+          "length": "patrolLength"
+        }
+      }
+    ]
+  }
+}
