@@ -26,6 +26,19 @@ type CompileOptions struct {
 	// base TreeSet and requires each overlaid document's top-level name to match
 	// its map key.
 	StrictAuthored bool
+	// AllowBaseReplacement, when used with Overlay alongside StrictAuthored,
+	// permits an overlaid document to replace a tree of the same name in the
+	// base TreeSet while keeping the requirement that its top-level name match
+	// its map key.
+	//
+	// It exists for a host whose base set is a default its own content is meant
+	// to override, rather than a contract that content must not touch. The
+	// resulting set reports what was replaced through TreeSet.ReplacedNames, so
+	// a host can record the override instead of discovering it from behavior.
+	//
+	// It has no effect without StrictAuthored, which is what forbids
+	// replacement in the first place.
+	AllowBaseReplacement bool
 }
 
 // TreeSet is an immutable, validated set of compiled behavior tree documents
@@ -36,6 +49,21 @@ type TreeSet[B, E, P any] struct {
 	names     []string
 	luaLeaves map[string]*compiledLuaLeaf[B, E]
 	luaTypes  []string
+	replaced  []string
+}
+
+// ReplacedNames reports, in sorted order, the names this set's overlaid
+// documents took over from the set they were layered onto.
+//
+// It is empty for a set that was compiled rather than overlaid, and for an
+// overlay that added only new names. A host that permits replacement through
+// CompileOptions.AllowBaseReplacement reads it to record which of its defaults
+// the content it loaded is standing in for.
+func (set *TreeSet[B, E, P]) ReplacedNames() []string {
+	if set == nil {
+		return nil
+	}
+	return slices.Clone(set.replaced)
 }
 
 // TreeSetSources reports the *.json file names in dir of fsys in sorted order.
@@ -137,7 +165,8 @@ func (registry *Registry[B, E, P]) LoadTreeSet(fsys fs.FS, treesDir string, luaD
 // Overlay compiles an immutable TreeSet layered onto base, merging Lua leaves
 // and validating all trees together. When options.StrictAuthored is true,
 // overlaid trees may not shadow any tree name present in base and each
-// document's top-level name must match its map key.
+// document's top-level name must match its map key; options.AllowBaseReplacement
+// permits the shadowing while keeping the name requirement.
 func (base *TreeSet[B, E, P]) Overlay(
 	documents map[string][]byte,
 	options CompileOptions,
@@ -167,7 +196,7 @@ func (base *TreeSet[B, E, P]) Overlay(
 
 	overlayTrees := make(map[string]*compiledTree[B, E, P], len(documents))
 	for _, source := range sortedKeys(documents) {
-		if options.StrictAuthored {
+		if options.StrictAuthored && !options.AllowBaseReplacement {
 			if _, reserved := base.trees[source]; reserved {
 				return nil, &ReservedTreeNameError{Source: source, Name: source}
 			}
@@ -190,7 +219,7 @@ func (base *TreeSet[B, E, P]) Overlay(
 					Actual:   tree.document.Name,
 				}
 			}
-			if _, reserved := base.trees[tree.document.Name]; reserved {
+			if _, reserved := base.trees[tree.document.Name]; reserved && !options.AllowBaseReplacement {
 				return nil, &ReservedTreeNameError{Source: source, Name: tree.document.Name}
 			}
 		}
@@ -205,9 +234,11 @@ func (base *TreeSet[B, E, P]) Overlay(
 	}
 
 	mergedTrees := make(map[string]*compiledTree[B, E, P], len(base.trees)+len(overlayTrees))
+	replacedNames := make([]string, 0, len(overlayTrees))
 	for _, name := range base.names {
 		if replacement, replaced := overlayTrees[name]; replaced {
 			mergedTrees[name] = replacement
+			replacedNames = append(replacedNames, name)
 			continue
 		}
 		baseTree := base.trees[name]
@@ -240,6 +271,7 @@ func (base *TreeSet[B, E, P]) Overlay(
 		names:     sortedKeys(mergedTrees),
 		luaLeaves: mergedLeaves,
 		luaTypes:  luaTypes,
+		replaced:  replacedNames,
 	}, nil
 }
 

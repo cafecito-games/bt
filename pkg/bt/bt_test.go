@@ -438,3 +438,89 @@ func TestDocumentFieldsCarryDescriptions(t *testing.T) {
 		})
 	}
 }
+
+// TestOverlayBaseReplacement covers overlaying a document onto a base tree of
+// the same name.
+//
+// A host whose committed set is a default its own content is meant to override
+// needs the replacement StrictAuthored forbids, without giving up the rule that
+// a document's name match the key it was supplied under. The resulting set must
+// serve the replacement and report what it took over, so an override is
+// recorded rather than discovered from behavior.
+func TestOverlayBaseReplacement(t *testing.T) {
+	t.Parallel()
+
+	registry := newTestRegistry(t)
+	base, err := registry.CompileTreeSet(map[string][]byte{
+		"guard": []byte(`{"schema_version":1,"name":"guard","root":{"type":"RecordAction","params":{"name":"committed"}}}`),
+	}, bt.CompileOptions{})
+	require.NoError(t, err)
+
+	replacement := map[string][]byte{
+		"guard": []byte(`{"schema_version":1,"name":"guard","root":{"type":"RecordAction","params":{"name":"authored"}}}`),
+	}
+
+	t.Run("refused without the option", func(t *testing.T) {
+		t.Parallel()
+
+		_, overlayErr := base.Overlay(replacement, bt.CompileOptions{StrictAuthored: true})
+		var reservedErr *bt.ReservedTreeNameError
+		require.ErrorAs(t, overlayErr, &reservedErr)
+	})
+
+	t.Run("the name rule still applies", func(t *testing.T) {
+		t.Parallel()
+
+		_, overlayErr := base.Overlay(map[string][]byte{
+			"guard": []byte(`{"schema_version":1,"name":"other","root":{"type":"RecordAction","params":{"name":"authored"}}}`),
+		}, bt.CompileOptions{StrictAuthored: true, AllowBaseReplacement: true})
+		var mismatchErr *bt.TreeNameMismatchError
+		require.ErrorAs(t, overlayErr, &mismatchErr)
+	})
+
+	t.Run("the replacement is served and reported", func(t *testing.T) {
+		t.Parallel()
+
+		overlaid, overlayErr := base.Overlay(replacement,
+			bt.CompileOptions{StrictAuthored: true, AllowBaseReplacement: true})
+		require.NoError(t, overlayErr)
+		assert.Equal(t, []string{"guard"}, overlaid.Names())
+		assert.Equal(t, []string{"guard"}, overlaid.ReplacedNames())
+
+		// The tree that runs is the authored one, not the committed one it
+		// stands in for.
+		environment := &testEnv{}
+		root, buildErr := overlaid.Build("guard", testParams{})
+		require.NoError(t, buildErr)
+		root.Tick(&bt.Tick[testBoard, *testEnv]{
+			Number:     1,
+			Blackboard: &bt.Blackboard[testBoard]{},
+			Env:        environment,
+		})
+		assert.Equal(t, []string{"authored"}, environment.Actions)
+
+		// The base set is untouched: a TreeSet is immutable, so a host that
+		// keeps both can still build the default it replaced.
+		baseEnvironment := &testEnv{}
+		baseRoot, baseBuildErr := base.Build("guard", testParams{})
+		require.NoError(t, baseBuildErr)
+		baseRoot.Tick(&bt.Tick[testBoard, *testEnv]{
+			Number:     1,
+			Blackboard: &bt.Blackboard[testBoard]{},
+			Env:        baseEnvironment,
+		})
+		assert.Equal(t, []string{"committed"}, baseEnvironment.Actions)
+		assert.Empty(t, base.ReplacedNames())
+	})
+
+	t.Run("an added name is not a replacement", func(t *testing.T) {
+		t.Parallel()
+
+		overlaid, overlayErr := base.Overlay(map[string][]byte{
+			"extra": []byte(`{"schema_version":1,"name":"extra","root":{"type":"RecordAction","params":{"name":"extra"}}}`),
+		}, bt.CompileOptions{StrictAuthored: true, AllowBaseReplacement: true})
+		require.NoError(t, overlayErr)
+		assert.Equal(t, []string{"extra", "guard"}, overlaid.Names())
+		assert.Empty(t, overlaid.ReplacedNames())
+	})
+}
