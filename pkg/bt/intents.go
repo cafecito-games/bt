@@ -15,18 +15,17 @@ import "fmt"
 // A generated action group receives one as a parameter. The zero value stages
 // nothing, which keeps a group usable in a unit test that only reads.
 type Intents[E any] struct {
-	stage func(apply func(env E))
-	env   E
-	bound bool
+	staged *[]func(env E)
+	env    E
 }
 
 // Do stages apply to run against the host environment if, and only if, the
 // calling leaf returns Running or Success.
 func (intents Intents[E]) Do(apply func(env E)) {
-	if intents.stage == nil || apply == nil {
+	if intents.staged == nil || apply == nil {
 		return
 	}
-	intents.stage(apply)
+	*intents.staged = append(*intents.staged, apply)
 }
 
 // Read runs inspect against the host environment now, so an action can decide
@@ -39,7 +38,7 @@ func (intents Intents[E]) Do(apply func(env E)) {
 // through it is writing to live state, outside the commit semantics Do exists
 // to honor. Mutate in Do.
 func (intents Intents[E]) Read(inspect func(env E)) {
-	if !intents.bound || inspect == nil {
+	if intents.staged == nil || inspect == nil {
 		return
 	}
 	inspect(intents.env)
@@ -52,7 +51,7 @@ func SessionIntents[B, E any](session *LuaSession[B, E]) Intents[E] {
 	if session == nil {
 		return Intents[E]{}
 	}
-	return Intents[E]{stage: session.StageIntent, env: session.Env(), bound: true}
+	return Intents[E]{staged: &session.stagedIntents, env: session.env}
 }
 
 // Budget charges a Lua leaf's quotas for work a host call performs. The bridge
@@ -103,7 +102,7 @@ func CallBudget(call *HostCall) Budget {
 // Success; a fault rolls both back. The zero value does nothing.
 type BlackboardWriter[B any] struct {
 	blackboard *B
-	markDirty  func()
+	dirty      *bool
 }
 
 // Read passes the staged blackboard to inspect.
@@ -121,8 +120,8 @@ func (writer BlackboardWriter[B]) Update(apply func(blackboard *B)) {
 		return
 	}
 	apply(writer.blackboard)
-	if writer.markDirty != nil {
-		writer.markDirty()
+	if writer.dirty != nil {
+		*writer.dirty = true
 	}
 }
 
@@ -134,8 +133,8 @@ func SessionBlackboardWriter[B, E any](session *LuaSession[B, E]) BlackboardWrit
 		return BlackboardWriter[B]{}
 	}
 	return BlackboardWriter[B]{
-		blackboard: session.Blackboard(),
-		markDirty:  session.MarkBlackboardDirty,
+		blackboard: session.stagedBlackboard,
+		dirty:      &session.blackboardDirty,
 	}
 }
 
