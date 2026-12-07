@@ -145,6 +145,18 @@ func Emit(surface *Surface) ([]byte, error) {
 	return formatted, nil
 }
 
+// recordFieldUsesCall reports whether boxing a record field needs the active
+// HostCall to allocate a pooled handle.
+func recordFieldUsesCall(fieldType Type) bool {
+	if fieldType.Record != "" {
+		return true
+	}
+	if fieldType.Element != nil {
+		return recordFieldUsesCall(*fieldType.Element)
+	}
+	return false
+}
+
 // emitRecordProjection writes a lazy handle type for a record. Projecting
 // eagerly built a table per record whether Lua read it or not; a handle keeps
 // the Go value and resolves a field on access, which measured about three
@@ -154,14 +166,26 @@ func emitRecordProjection(buffer *bytes.Buffer, record Record, helpers map[strin
 	helpers["handleType"] = true
 	lower := lowerFirst(record.GoName)
 	handleType := lower + "HandleType"
+	usesCall := false
+	for _, field := range record.Fields {
+		if recordFieldUsesCall(field.Type) {
+			usesCall = true
+			break
+		}
+	}
 
 	// One field lookup serves both access and iteration, so pairs() and a
 	// direct read can never disagree.
 	fmt.Fprintf(buffer, "// %sField reads one projected field of %s.\n", lower, record.GoName)
-	fmt.Fprintf(buffer, "func %sField(value *%s, field string) luascript.Value {\n\tswitch field {\n",
-		lower, record.GoName)
+	if usesCall {
+		fmt.Fprintf(buffer, "func %sField(call *luascript.HostCall, value *%s, field string) luascript.Value {\n\tswitch field {\n",
+			lower, record.GoName)
+	} else {
+		fmt.Fprintf(buffer, "func %sField(value *%s, field string) luascript.Value {\n\tswitch field {\n",
+			lower, record.GoName)
+	}
 	for _, field := range record.Fields {
-		expression, err := boxExpression(field.Type, "value."+field.GoName, helpers)
+		expression, err := boxExpression(field.Type, "value."+field.GoName, "call", helpers)
 		if err != nil {
 			return fmt.Errorf("%s.%s: %w", record.GoName, field.GoName, err)
 		}
@@ -180,6 +204,10 @@ func emitRecordProjection(buffer *bytes.Buffer, record Record, helpers map[strin
 	}
 	fmt.Fprintf(buffer, "}\n\n")
 
+	fieldCallPrefix := ""
+	if usesCall {
+		fieldCallPrefix = "call, "
+	}
 	fmt.Fprintf(buffer, "// %s projects %s lazily: a field is read from the Go\n", handleType, record.GoName)
 	fmt.Fprintf(buffer, "// value only when Lua asks for it.\n")
 	fmt.Fprintf(buffer, "var %s = mustHandleType(%q, luascript.HandleTypeOptions{\n",
@@ -187,14 +215,14 @@ func emitRecordProjection(buffer *bytes.Buffer, record Record, helpers map[strin
 	fmt.Fprintf(buffer, "\tIndex: func(call *luascript.HostCall, field string) (luascript.Value, error) {\n")
 	fmt.Fprintf(buffer, "\t\tvalue, _ := call.Receiver().(*%s)\n", record.GoName)
 	fmt.Fprintf(buffer, "\t\tif value == nil {\n\t\t\treturn luascript.Nil(), nil\n\t\t}\n")
-	fmt.Fprintf(buffer, "\t\treturn %sField(value, field), nil\n\t},\n", lower)
+	fmt.Fprintf(buffer, "\t\treturn %sField(%svalue, field), nil\n\t},\n", lower, fieldCallPrefix)
 	fmt.Fprintf(buffer, "\tIterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {\n")
 	fmt.Fprintf(buffer, "\t\tvalue, _ := call.Receiver().(*%s)\n", record.GoName)
 	fmt.Fprintf(buffer, "\t\tnext := nextFieldIndex(%sFieldNames, previousKey)\n", lower)
 	fmt.Fprintf(buffer, "\t\tif value == nil || next >= len(%sFieldNames) {\n", lower)
 	fmt.Fprintf(buffer, "\t\t\treturn luascript.Nil(), luascript.Nil(), nil\n\t\t}\n")
 	fmt.Fprintf(buffer, "\t\tname := %sFieldNames[next]\n", lower)
-	fmt.Fprintf(buffer, "\t\treturn luascript.String(name), %sField(value, name), nil\n\t},\n", lower)
+	fmt.Fprintf(buffer, "\t\treturn luascript.String(name), %sField(%svalue, name), nil\n\t},\n", lower, fieldCallPrefix)
 	fmt.Fprintf(buffer, "})\n\n")
 
 	fmt.Fprintf(buffer, "// %sListHandleType projects a []%s without building a\n", lower, record.GoName)
@@ -208,7 +236,7 @@ func emitRecordProjection(buffer *bytes.Buffer, record Record, helpers map[strin
 	fmt.Fprintf(buffer, "\t\trecords, _ := call.Receiver().([]%s)\n", record.GoName)
 	fmt.Fprintf(buffer, "\t\tif index < 1 || index > int64(len(records)) {\n")
 	fmt.Fprintf(buffer, "\t\t\treturn luascript.Nil(), nil\n\t\t}\n")
-	fmt.Fprintf(buffer, "\t\treturn %s.New(&records[index-1]), nil\n\t},\n", handleType)
+	fmt.Fprintf(buffer, "\t\treturn call.NewHandle(%s, &records[index-1]), nil\n\t},\n", handleType)
 	fmt.Fprintf(buffer, "})\n\n")
 	return nil
 }
@@ -217,11 +245,11 @@ func emitRecordProjection(buffer *bytes.Buffer, record Record, helpers map[strin
 // documentation cannot drift from the projection above it.
 func emitRecordDoc(buffer *bytes.Buffer, record Record) {
 	fmt.Fprintf(buffer, "// %sFields documents %s for generated API metadata.\n", lowerFirst(record.GoName), record.GoName)
-	fmt.Fprintf(buffer, "func %sFields() []bt.LuaFieldDoc {\n\treturn []bt.LuaFieldDoc{\n", lowerFirst(record.GoName))
+	fmt.Fprintf(buffer, "var %sFields = []bt.LuaFieldDoc{\n", lowerFirst(record.GoName))
 	for _, field := range record.Fields {
-		fmt.Fprintf(buffer, "\t\t%s,\n", fieldDocExpression(field))
+		fmt.Fprintf(buffer, "\t%s,\n", fieldDocExpression(field))
 	}
-	fmt.Fprintf(buffer, "\t}\n}\n\n")
+	fmt.Fprintf(buffer, "}\n\n")
 }
 
 // fieldDocExpression renders one LuaFieldDoc literal. A field whose own type is
@@ -231,7 +259,7 @@ func fieldDocExpression(field RecordField) string {
 	literal := fmt.Sprintf("{Name: %q, Type: %q, Nullable: %t, Description: %q",
 		field.LuaName, field.Type.API, field.Type.Nullable, field.Description)
 	if field.Type.Record != "" {
-		literal += fmt.Sprintf(", Class: %q, Fields: %sFields()",
+		literal += fmt.Sprintf(", Class: %q, Fields: %sFields",
 			field.Type.RecordClass, lowerFirst(field.Type.Record))
 	}
 	return literal + "}"
@@ -274,11 +302,24 @@ func emitGroup(buffer *bytes.Buffer, group Group, helpers map[string]bool) error
 	case group.BlackboardGoName != "":
 		parameters = "[E any]"
 	}
-	fmt.Fprintf(buffer, "func %s%s(bridge *bt.LuaBridge[%s, %s], resolve func(*bt.LuaSession[%s, %s]) *%s) {\n",
-		registrar, parameters, blackboard, environment, blackboard, environment, group.GoName)
+	groupType := "*" + group.GoName
+	if group.ValueReceiver {
+		groupType = group.GoName
+	}
+	fmt.Fprintf(buffer, "func %s%s(bridge *bt.LuaBridge[%s, %s], resolve func(*bt.LuaSession[%s, %s]) %s) {\n",
+		registrar, parameters, blackboard, environment, blackboard, environment, groupType)
+
+	resolver := "resolve"
+	if !group.ValueReceiver && len(group.Members) > 0 {
+		fmt.Fprintf(buffer, "\tgroupSlot := bridge.AllocGroupSlot()\n")
+		fmt.Fprintf(buffer, "\tresolveGroup := func(session *bt.LuaSession[%s, %s]) %s {\n", blackboard, environment, groupType)
+		fmt.Fprintf(buffer, "\t\treturn bt.SessionGroup(session, groupSlot, resolve)\n")
+		fmt.Fprintf(buffer, "\t}\n")
+		resolver = "resolveGroup"
+	}
 
 	for _, member := range group.Members {
-		if err := emitMember(buffer, group, member, helpers); err != nil {
+		if err := emitMember(buffer, group, member, resolver, helpers); err != nil {
 			return err
 		}
 	}
@@ -286,7 +327,7 @@ func emitGroup(buffer *bytes.Buffer, group Group, helpers map[string]bool) error
 	return nil
 }
 
-func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[string]bool) error {
+func emitMember(buffer *bytes.Buffer, group Group, member Member, resolver string, helpers map[string]bool) error {
 	probe, err := probeExpression(member.Return.Type)
 	if err != nil {
 		return fmt.Errorf("%s.%s: %w", group.GoName, member.GoName, err)
@@ -306,8 +347,8 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 		})
 		fmt.Fprintf(buffer, "\tbridge.%s(%q, bt.LuaFieldDoc%s, %s,\n", register, member.LuaName, doc, probe)
 		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[%s, %s]) luascript.Value {\n", blackboard, environment)
-		call := fmt.Sprintf("resolve(session).%s()", member.GoName)
-		expression, boxErr := boxExpression(member.Return.Type, "result", helpers)
+		call := fmt.Sprintf("%s(session).%s()", resolver, member.GoName)
+		expression, boxErr := boxExpression(member.Return.Type, "result", "session", helpers)
 		if boxErr != nil {
 			return fmt.Errorf("%s.%s: %w", group.GoName, member.GoName, boxErr)
 		}
@@ -350,7 +391,7 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 					fmt.Fprintf(buffer, ", Optional: true")
 				}
 				if parameter.Type.Record != "" {
-					fmt.Fprintf(buffer, ", Class: %q, Fields: %sFields()",
+					fmt.Fprintf(buffer, ", Class: %q, Fields: %sFields",
 						parameter.Type.RecordClass, lowerFirst(parameter.Type.Record))
 				}
 				fmt.Fprintf(buffer, "},\n")
@@ -363,7 +404,7 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 		}
 		if member.Return.Type.Record != "" {
 			fmt.Fprintf(buffer, "\t\tReturnClass: %q,\n", member.Return.Type.RecordClass)
-			fmt.Fprintf(buffer, "\t\tReturnFields: %sFields(),\n", lowerFirst(member.Return.Type.Record))
+			fmt.Fprintf(buffer, "\t\tReturnFields: %sFields,\n", lowerFirst(member.Return.Type.Record))
 		}
 		fmt.Fprintf(buffer, "\t\tDescription: %q,\n\t}, %s,\n", member.Description, probe)
 		fmt.Fprintf(buffer, "\t\tfunc(session *bt.LuaSession[%s, %s], call *bt.HostCall) (luascript.Value, error) {\n", blackboard, environment)
@@ -447,18 +488,18 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, helpers map[st
 			arguments = append(arguments, castArgument(parameter.Type, local))
 			luaIndex++
 		}
-		expression, boxErr := boxExpression(member.Return.Type, "result", helpers)
+		expression, boxErr := boxExpression(member.Return.Type, "result", "session", helpers)
 		if boxErr != nil {
 			return fmt.Errorf("%s.%s: %w", group.GoName, member.GoName, boxErr)
 		}
 		if member.ReturnsError {
 			// A host error aborts the call; the leaf sees it as a host failure.
-			fmt.Fprintf(buffer, "\t\t\tresult, callErr := resolve(session).%s(%s)\n",
-				member.GoName, strings.Join(arguments, ", "))
+			fmt.Fprintf(buffer, "\t\t\tresult, callErr := %s(session).%s(%s)\n",
+				resolver, member.GoName, strings.Join(arguments, ", "))
 			fmt.Fprintf(buffer, "\t\t\tif callErr != nil {\n\t\t\t\treturn luascript.Nil(), callErr\n\t\t\t}\n")
 		} else {
-			fmt.Fprintf(buffer, "\t\t\tresult := resolve(session).%s(%s)\n",
-				member.GoName, strings.Join(arguments, ", "))
+			fmt.Fprintf(buffer, "\t\t\tresult := %s(session).%s(%s)\n",
+				resolver, member.GoName, strings.Join(arguments, ", "))
 		}
 		fmt.Fprintf(buffer, "\t\t\treturn %s, nil\n\t\t})\n", expression)
 		return nil
@@ -492,22 +533,22 @@ func castArgument(parameterType Type, local string) string {
 // boxExpression renders a Go expression as a luascript.Value, recursing
 // through pointers and slices. It records any generated helper it needs on
 // helpers, which Emit writes into the file.
-func boxExpression(valueType Type, expression string, helpers map[string]bool) (string, error) {
+func boxExpression(valueType Type, expression string, pool string, helpers map[string]bool) (string, error) {
 	switch {
 	case valueType.Nullable && valueType.Record != "":
 		// A nil pointer must reach Lua as nil, not a handle wrapping nil.
-		helpers["optional"] = true
-		return fmt.Sprintf("luaOptionalHandle(%s, %sHandleType)",
-			expression, lowerFirst(valueType.Record)), nil
+		helpers["optionalHandle"] = true
+		return fmt.Sprintf("luaOptionalHandle(%s, %s, %sHandleType)",
+			pool, expression, lowerFirst(valueType.Record)), nil
 
 	case strings.HasPrefix(valueType.API, "list<") && valueType.Record != "":
-		return fmt.Sprintf("%sListHandleType.New(%s)", lowerFirst(valueType.Record), expression), nil
+		return fmt.Sprintf("%s.NewHandle(%sListHandleType, %s)", pool, lowerFirst(valueType.Record), expression), nil
 
 	case valueType.Nullable:
 		if valueType.Element == nil {
 			return "", fmt.Errorf("nullable %s has no element type", valueType.API)
 		}
-		inner, err := boxExpression(*valueType.Element, "value", helpers)
+		inner, err := boxExpression(*valueType.Element, "value", pool, helpers)
 		if err != nil {
 			return "", err
 		}
@@ -519,7 +560,7 @@ func boxExpression(valueType Type, expression string, helpers map[string]bool) (
 		if valueType.Element == nil {
 			return "", fmt.Errorf("%s has no element type", valueType.API)
 		}
-		inner, err := boxExpression(*valueType.Element, "item", helpers)
+		inner, err := boxExpression(*valueType.Element, "item", pool, helpers)
 		if err != nil {
 			return "", err
 		}
@@ -528,7 +569,7 @@ func boxExpression(valueType Type, expression string, helpers map[string]bool) (
 			expression, valueType.Element.GoName, inner), nil
 
 	case valueType.Record != "":
-		return fmt.Sprintf("%sHandleType.New(&%s)", lowerFirst(valueType.Record), expression), nil
+		return fmt.Sprintf("%s.NewHandle(%sHandleType, &%s)", pool, lowerFirst(valueType.Record), expression), nil
 
 	default:
 		boxer, known := boxers[valueType.API]
@@ -579,13 +620,21 @@ func luaOptional[T any](value *T, box func(T) luascript.Value) luascript.Value {
 	return box(*value)
 }
 
-// luaOptionalHandle projects a pointer as a handle, or nil when absent, so a
-// missing record reaches Lua as nil rather than a handle wrapping nothing.
-func luaOptionalHandle[T any](value *T, handleType *luascript.HandleType) luascript.Value {
+`)
+	}
+	if helpers["optionalHandle"] {
+		fmt.Fprintf(buffer, `// luaHandlePool allocates handles from an active VM's per-call handle pool.
+type luaHandlePool interface {
+	NewHandle(*luascript.HandleType, any) luascript.Value
+}
+
+// luaOptionalHandle projects a pointer as a pooled handle, or nil when absent,
+// so a missing record reaches Lua as nil rather than a handle wrapping nothing.
+func luaOptionalHandle[T any, P luaHandlePool](pool P, value *T, handleType *luascript.HandleType) luascript.Value {
 	if value == nil {
 		return luascript.Nil()
 	}
-	return handleType.New(value)
+	return pool.NewHandle(handleType, value)
 }
 
 `)
@@ -697,7 +746,7 @@ func emitRecordDecoder(buffer *bytes.Buffer, record Record) error {
 	fmt.Fprintf(buffer, "func %sFromLua(value luascript.Value, argument int) (*%s, error) {\n",
 		lower, record.GoName)
 	fmt.Fprintf(buffer, "\tif value.IsNil() {\n\t\treturn nil, nil\n\t}\n")
-	fmt.Fprintf(buffer, "\tmembers, err := bt.LuaRecordFields(value, %q, %sFields())\n", record.GoName, lower)
+	fmt.Fprintf(buffer, "\tmembers, err := bt.LuaRecordFields(value, %q, %sFields)\n", record.GoName, lower)
 	fmt.Fprintf(buffer, "\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"argument #%%d: %%w\", argument+1, err)\n\t}\n")
 	fmt.Fprintf(buffer, "\tdecoded := &%s{}\n", record.GoName)
 

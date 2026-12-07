@@ -45,24 +45,29 @@ func luaOptional[T any](value *T, box func(T) luascript.Value) luascript.Value {
 	return box(*value)
 }
 
-// luaOptionalHandle projects a pointer as a handle, or nil when absent, so a
-// missing record reaches Lua as nil rather than a handle wrapping nothing.
-func luaOptionalHandle[T any](value *T, handleType *luascript.HandleType) luascript.Value {
+// luaHandlePool allocates handles from an active VM's per-call handle pool.
+type luaHandlePool interface {
+	NewHandle(*luascript.HandleType, any) luascript.Value
+}
+
+// luaOptionalHandle projects a pointer as a pooled handle, or nil when absent,
+// so a missing record reaches Lua as nil rather than a handle wrapping nothing.
+func luaOptionalHandle[T any, P luaHandlePool](pool P, value *T, handleType *luascript.HandleType) luascript.Value {
 	if value == nil {
 		return luascript.Nil()
 	}
-	return handleType.New(value)
+	return pool.NewHandle(handleType, value)
 }
 
 // effectField reads one projected field of Effect.
-func effectField(value *Effect, field string) luascript.Value {
+func effectField(call *luascript.HostCall, value *Effect, field string) luascript.Value {
 	switch field {
 	case "id":
 		return luascript.String(string(value.ID))
 	case "remaining_ticks":
 		return luascript.Int(int64(value.RemainingTicks))
 	case "modifiers":
-		return modifierListHandleType.New(value.Modifiers)
+		return call.NewHandle(modifierListHandleType, value.Modifiers)
 	}
 	return luascript.Nil()
 }
@@ -79,7 +84,7 @@ var effectHandleType = mustHandleType("bt.Effect", luascript.HandleTypeOptions{
 		if value == nil {
 			return luascript.Nil(), nil
 		}
-		return effectField(value, field), nil
+		return effectField(call, value, field), nil
 	},
 	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
 		value, _ := call.Receiver().(*Effect)
@@ -88,7 +93,7 @@ var effectHandleType = mustHandleType("bt.Effect", luascript.HandleTypeOptions{
 			return luascript.Nil(), luascript.Nil(), nil
 		}
 		name := effectFieldNames[next]
-		return luascript.String(name), effectField(value, name), nil
+		return luascript.String(name), effectField(call, value, name), nil
 	},
 })
 
@@ -104,19 +109,19 @@ var effectListHandleType = mustHandleType("bt.Effect[]", luascript.HandleTypeOpt
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return effectHandleType.New(&records[index-1]), nil
+		return call.NewHandle(effectHandleType, &records[index-1]), nil
 	},
 })
 
 // effectFilterField reads one projected field of EffectFilter.
-func effectFilterField(value *EffectFilter, field string) luascript.Value {
+func effectFilterField(call *luascript.HostCall, value *EffectFilter, field string) luascript.Value {
 	switch field {
 	case "mode":
 		return luascript.String(string(value.Mode))
 	case "id":
 		return luaOptional(value.ID, func(value string) luascript.Value { return luascript.String(string(value)) })
 	case "modifier":
-		return luaOptionalHandle(value.Modifier, modifierFilterHandleType)
+		return luaOptionalHandle(call, value.Modifier, modifierFilterHandleType)
 	}
 	return luascript.Nil()
 }
@@ -133,7 +138,7 @@ var effectFilterHandleType = mustHandleType("bt.EffectFilter", luascript.HandleT
 		if value == nil {
 			return luascript.Nil(), nil
 		}
-		return effectFilterField(value, field), nil
+		return effectFilterField(call, value, field), nil
 	},
 	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
 		value, _ := call.Receiver().(*EffectFilter)
@@ -142,7 +147,7 @@ var effectFilterHandleType = mustHandleType("bt.EffectFilter", luascript.HandleT
 			return luascript.Nil(), luascript.Nil(), nil
 		}
 		name := effectFilterFieldNames[next]
-		return luascript.String(name), effectFilterField(value, name), nil
+		return luascript.String(name), effectFilterField(call, value, name), nil
 	},
 })
 
@@ -158,7 +163,7 @@ var effectFilterListHandleType = mustHandleType("bt.EffectFilter[]", luascript.H
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return effectFilterHandleType.New(&records[index-1]), nil
+		return call.NewHandle(effectFilterHandleType, &records[index-1]), nil
 	},
 })
 
@@ -210,7 +215,7 @@ var modifierListHandleType = mustHandleType("bt.Modifier[]", luascript.HandleTyp
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return modifierHandleType.New(&records[index-1]), nil
+		return call.NewHandle(modifierHandleType, &records[index-1]), nil
 	},
 })
 
@@ -264,17 +269,17 @@ var modifierFilterListHandleType = mustHandleType("bt.ModifierFilter[]", luascri
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return modifierFilterHandleType.New(&records[index-1]), nil
+		return call.NewHandle(modifierFilterHandleType, &records[index-1]), nil
 	},
 })
 
 // movementField reads one projected field of Movement.
-func movementField(value *Movement, field string) luascript.Value {
+func movementField(call *luascript.HostCall, value *Movement, field string) luascript.Value {
 	switch field {
 	case "state":
 		return luascript.String(string(value.State))
 	case "next_step":
-		return luaOptionalHandle(value.NextStep, stepHandleType)
+		return luaOptionalHandle(call, value.NextStep, stepHandleType)
 	}
 	return luascript.Nil()
 }
@@ -291,7 +296,7 @@ var movementHandleType = mustHandleType("bt.Movement", luascript.HandleTypeOptio
 		if value == nil {
 			return luascript.Nil(), nil
 		}
-		return movementField(value, field), nil
+		return movementField(call, value, field), nil
 	},
 	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
 		value, _ := call.Receiver().(*Movement)
@@ -300,7 +305,7 @@ var movementHandleType = mustHandleType("bt.Movement", luascript.HandleTypeOptio
 			return luascript.Nil(), luascript.Nil(), nil
 		}
 		name := movementFieldNames[next]
-		return luascript.String(name), movementField(value, name), nil
+		return luascript.String(name), movementField(call, value, name), nil
 	},
 })
 
@@ -316,12 +321,12 @@ var movementListHandleType = mustHandleType("bt.Movement[]", luascript.HandleTyp
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return movementHandleType.New(&records[index-1]), nil
+		return call.NewHandle(movementHandleType, &records[index-1]), nil
 	},
 })
 
 // observedField reads one projected field of Observed.
-func observedField(value *Observed, field string) luascript.Value {
+func observedField(call *luascript.HostCall, value *Observed, field string) luascript.Value {
 	switch field {
 	case "ref":
 		return luascript.String(string(value.Ref))
@@ -332,9 +337,9 @@ func observedField(value *Observed, field string) luascript.Value {
 	case "has_line_of_sight":
 		return luascript.Bool(value.HasLineOfSight)
 	case "movement":
-		return movementHandleType.New(&value.Movement)
+		return call.NewHandle(movementHandleType, &value.Movement)
 	case "effects":
-		return effectListHandleType.New(value.Effects)
+		return call.NewHandle(effectListHandleType, value.Effects)
 	}
 	return luascript.Nil()
 }
@@ -351,7 +356,7 @@ var observedHandleType = mustHandleType("bt.Observed", luascript.HandleTypeOptio
 		if value == nil {
 			return luascript.Nil(), nil
 		}
-		return observedField(value, field), nil
+		return observedField(call, value, field), nil
 	},
 	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
 		value, _ := call.Receiver().(*Observed)
@@ -360,7 +365,7 @@ var observedHandleType = mustHandleType("bt.Observed", luascript.HandleTypeOptio
 			return luascript.Nil(), luascript.Nil(), nil
 		}
 		name := observedFieldNames[next]
-		return luascript.String(name), observedField(value, name), nil
+		return luascript.String(name), observedField(call, value, name), nil
 	},
 })
 
@@ -376,17 +381,17 @@ var observedListHandleType = mustHandleType("bt.Observed[]", luascript.HandleTyp
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return observedHandleType.New(&records[index-1]), nil
+		return call.NewHandle(observedHandleType, &records[index-1]), nil
 	},
 })
 
 // selfSnapshotField reads one projected field of SelfSnapshot.
-func selfSnapshotField(value *SelfSnapshot, field string) luascript.Value {
+func selfSnapshotField(call *luascript.HostCall, value *SelfSnapshot, field string) luascript.Value {
 	switch field {
 	case "hp":
 		return luascript.Int(int64(value.HP))
 	case "movement":
-		return movementHandleType.New(&value.Movement)
+		return call.NewHandle(movementHandleType, &value.Movement)
 	}
 	return luascript.Nil()
 }
@@ -403,7 +408,7 @@ var selfSnapshotHandleType = mustHandleType("bt.SelfSnapshot", luascript.HandleT
 		if value == nil {
 			return luascript.Nil(), nil
 		}
-		return selfSnapshotField(value, field), nil
+		return selfSnapshotField(call, value, field), nil
 	},
 	Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
 		value, _ := call.Receiver().(*SelfSnapshot)
@@ -412,7 +417,7 @@ var selfSnapshotHandleType = mustHandleType("bt.SelfSnapshot", luascript.HandleT
 			return luascript.Nil(), luascript.Nil(), nil
 		}
 		name := selfSnapshotFieldNames[next]
-		return luascript.String(name), selfSnapshotField(value, name), nil
+		return luascript.String(name), selfSnapshotField(call, value, name), nil
 	},
 })
 
@@ -428,7 +433,7 @@ var selfSnapshotListHandleType = mustHandleType("bt.SelfSnapshot[]", luascript.H
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return selfSnapshotHandleType.New(&records[index-1]), nil
+		return call.NewHandle(selfSnapshotHandleType, &records[index-1]), nil
 	},
 })
 
@@ -480,79 +485,63 @@ var stepListHandleType = mustHandleType("bt.Step[]", luascript.HandleTypeOptions
 		if index < 1 || index > int64(len(records)) {
 			return luascript.Nil(), nil
 		}
-		return stepHandleType.New(&records[index-1]), nil
+		return call.NewHandle(stepHandleType, &records[index-1]), nil
 	},
 })
 
 // effectFields documents Effect for generated API metadata.
-func effectFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "id", Type: "string", Nullable: false, Description: "Authored identifier of the effect."},
-		{Name: "remaining_ticks", Type: "int32", Nullable: false, Description: "Ticks until the effect expires; zero when it is permanent."},
-		{Name: "modifiers", Type: "list<table>", Nullable: false, Description: "Every stat change the effect contributes.", Class: "Modifier", Fields: modifierFields()},
-	}
+var effectFields = []bt.LuaFieldDoc{
+	{Name: "id", Type: "string", Nullable: false, Description: "Authored identifier of the effect."},
+	{Name: "remaining_ticks", Type: "int32", Nullable: false, Description: "Ticks until the effect expires; zero when it is permanent."},
+	{Name: "modifiers", Type: "list<table>", Nullable: false, Description: "Every stat change the effect contributes.", Class: "Modifier", Fields: modifierFields},
 }
 
 // effectFilterFields documents EffectFilter for generated API metadata.
-func effectFilterFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "mode", Type: "string", Nullable: false, Description: "Whether the matched effect must be present or absent."},
-		{Name: "id", Type: "string", Nullable: true, Description: "Authored effect identifier to match; omit to match any effect."},
-		{Name: "modifier", Type: "table", Nullable: true, Description: "Narrows the match to one of the effect's stat modifiers.", Class: "ModifierFilter", Fields: modifierFilterFields()},
-	}
+var effectFilterFields = []bt.LuaFieldDoc{
+	{Name: "mode", Type: "string", Nullable: false, Description: "Whether the matched effect must be present or absent."},
+	{Name: "id", Type: "string", Nullable: true, Description: "Authored effect identifier to match; omit to match any effect."},
+	{Name: "modifier", Type: "table", Nullable: true, Description: "Narrows the match to one of the effect's stat modifiers.", Class: "ModifierFilter", Fields: modifierFilterFields},
 }
 
 // modifierFields documents Modifier for generated API metadata.
-func modifierFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "stat", Type: "stat", Nullable: false, Description: "Which statistic the modifier changes."},
-		{Name: "value", Type: "float64", Nullable: false, Description: "The modifier's magnitude."},
-	}
+var modifierFields = []bt.LuaFieldDoc{
+	{Name: "stat", Type: "stat", Nullable: false, Description: "Which statistic the modifier changes."},
+	{Name: "value", Type: "float64", Nullable: false, Description: "The modifier's magnitude."},
 }
 
 // modifierFilterFields documents ModifierFilter for generated API metadata.
-func modifierFilterFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "stat", Type: "stat", Nullable: false, Description: "Which statistic the modifier must change."},
-		{Name: "value", Type: "float64", Nullable: true, Description: "Magnitude the modifier is compared against; omit to match any magnitude."},
-		{Name: "min_remaining_ticks", Type: "int32", Nullable: true, Description: "Minimum ticks that must remain on the effect; omit to accept any."},
-	}
+var modifierFilterFields = []bt.LuaFieldDoc{
+	{Name: "stat", Type: "stat", Nullable: false, Description: "Which statistic the modifier must change."},
+	{Name: "value", Type: "float64", Nullable: true, Description: "Magnitude the modifier is compared against; omit to match any magnitude."},
+	{Name: "min_remaining_ticks", Type: "int32", Nullable: true, Description: "Minimum ticks that must remain on the effect; omit to accept any."},
 }
 
 // movementFields documents Movement for generated API metadata.
-func movementFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "state", Type: "string", Nullable: false, Description: "One of idle, moving, or blocked."},
-		{Name: "next_step", Type: "table", Nullable: true, Description: "The tile the entity is gliding into, or nil when it stands at rest.", Class: "Step", Fields: stepFields()},
-	}
+var movementFields = []bt.LuaFieldDoc{
+	{Name: "state", Type: "string", Nullable: false, Description: "One of idle, moving, or blocked."},
+	{Name: "next_step", Type: "table", Nullable: true, Description: "The tile the entity is gliding into, or nil when it stands at rest.", Class: "Step", Fields: stepFields},
 }
 
 // observedFields documents Observed for generated API metadata.
-func observedFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "ref", Type: "string", Nullable: false, Description: "Opaque reference accepted by other host calls."},
-		{Name: "hp", Type: "int32", Nullable: false, Description: "Current health points."},
-		{Name: "distance", Type: "int32", Nullable: false, Description: "Manhattan distance from the acting entity."},
-		{Name: "has_line_of_sight", Type: "bool", Nullable: false, Description: "Whether a clear line of sight holds."},
-		{Name: "movement", Type: "table", Nullable: false, Description: "Where the entity is and where it is headed.", Class: "Movement", Fields: movementFields()},
-		{Name: "effects", Type: "list<table>", Nullable: false, Description: "Every effect currently applied to the entity.", Class: "Effect", Fields: effectFields()},
-	}
+var observedFields = []bt.LuaFieldDoc{
+	{Name: "ref", Type: "string", Nullable: false, Description: "Opaque reference accepted by other host calls."},
+	{Name: "hp", Type: "int32", Nullable: false, Description: "Current health points."},
+	{Name: "distance", Type: "int32", Nullable: false, Description: "Manhattan distance from the acting entity."},
+	{Name: "has_line_of_sight", Type: "bool", Nullable: false, Description: "Whether a clear line of sight holds."},
+	{Name: "movement", Type: "table", Nullable: false, Description: "Where the entity is and where it is headed.", Class: "Movement", Fields: movementFields},
+	{Name: "effects", Type: "list<table>", Nullable: false, Description: "Every effect currently applied to the entity.", Class: "Effect", Fields: effectFields},
 }
 
 // selfSnapshotFields documents SelfSnapshot for generated API metadata.
-func selfSnapshotFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "hp", Type: "int32", Nullable: false, Description: "Current health points."},
-		{Name: "movement", Type: "table", Nullable: false, Description: "Where the acting entity stands and where it is headed.", Class: "Movement", Fields: movementFields()},
-	}
+var selfSnapshotFields = []bt.LuaFieldDoc{
+	{Name: "hp", Type: "int32", Nullable: false, Description: "Current health points."},
+	{Name: "movement", Type: "table", Nullable: false, Description: "Where the acting entity stands and where it is headed.", Class: "Movement", Fields: movementFields},
 }
 
 // stepFields documents Step for generated API metadata.
-func stepFields() []bt.LuaFieldDoc {
-	return []bt.LuaFieldDoc{
-		{Name: "x", Type: "int32", Nullable: false, Description: "Destination tile column."},
-		{Name: "y", Type: "int32", Nullable: false, Description: "Destination tile row."},
-	}
+var stepFields = []bt.LuaFieldDoc{
+	{Name: "x", Type: "int32", Nullable: false, Description: "Destination tile column."},
+	{Name: "y", Type: "int32", Nullable: false, Description: "Destination tile row."},
 }
 
 // RegisterSurfaceEnums declares every generated vocabulary on registry.
@@ -574,6 +563,10 @@ func RegisterSurfaceEnums[B, E, P any](registry *bt.Registry[B, E, P]) error {
 // RegisterActions wires every Actions member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
 func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSession[Squad, *World]) *Actions) {
+	groupSlot := bridge.AllocGroupSlot()
+	resolveGroup := func(session *bt.LuaSession[Squad, *World]) *Actions {
+		return bt.SessionGroup(session, groupSlot, resolve)
+	}
 	bridge.Action("boost", bt.LuaActionDoc{
 		Name: "boost",
 		Parameters: []bt.LuaFunctionParamDoc{
@@ -587,14 +580,14 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			result := resolve(session).Boost(bt.SessionIntents(session), Stat(arg0))
+			result := resolveGroup(session).Boost(bt.SessionIntents(session), Stat(arg0))
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("boost_unless", bt.LuaActionDoc{
 		Name: "boost_unless",
 		Parameters: []bt.LuaFunctionParamDoc{
 			{Name: "stat", Type: "stat", Nullable: false, Description: "which statistic the buff modifies."},
-			{Name: "filter", Type: "table", Nullable: false, Description: "the effect the target must not already carry.", Class: "EffectFilter", Fields: effectFilterFields()},
+			{Name: "filter", Type: "table", Nullable: false, Description: "the effect the target must not already carry.", Class: "EffectFilter", Fields: effectFilterFields},
 		},
 		Returns:     "bool",
 		Description: "BoostUnless stages a buff on stat unless the target already carries an effect the filter matches, so a leaf can express a guard without two round trips.",
@@ -611,7 +604,7 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 			if arg1 == nil {
 				return luascript.Nil(), fmt.Errorf("argument #%d: %s is required", 2, "EffectFilter")
 			}
-			result := resolve(session).BoostUnless(bt.SessionIntents(session), Stat(arg0), *arg1)
+			result := resolveGroup(session).BoostUnless(bt.SessionIntents(session), Stat(arg0), *arg1)
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("flee", bt.LuaActionDoc{
@@ -621,7 +614,7 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 		Description: "Flee stages a retreat toward the spawn anchor.",
 	}, luascript.Bool(false),
 		func(session *bt.LuaSession[Squad, *World], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).Flee(bt.SessionIntents(session))
+			result := resolveGroup(session).Flee(bt.SessionIntents(session))
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("rally_squad", bt.LuaActionDoc{
@@ -637,7 +630,7 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			result := resolve(session).RallySquad(bt.SessionIntents(session), bt.SessionBlackboardWriter(session), arg0)
+			result := resolveGroup(session).RallySquad(bt.SessionIntents(session), bt.SessionBlackboardWriter(session), arg0)
 			return luascript.Bool(result), nil
 		})
 	bridge.Action("retreat", bt.LuaActionDoc{
@@ -661,7 +654,7 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 				}
 				arg0 = bt.NewOptional(int32(supplied))
 			}
-			result := resolve(session).Retreat(bt.SessionIntents(session), arg0)
+			result := resolveGroup(session).Retreat(bt.SessionIntents(session), arg0)
 			return luascript.Bool(result), nil
 		})
 }
@@ -669,14 +662,18 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 // RegisterFields wires every Fields member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
 func RegisterFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Fields) {
-	bridge.Field("self", bt.LuaFieldDoc{Name: "self", Type: "table", Nullable: false, Description: "Self is the acting entity's own snapshot, read without a call.", Class: "SelfSnapshot", Fields: selfSnapshotFields()}, selfSnapshotHandleType.New((*SelfSnapshot)(nil)),
+	groupSlot := bridge.AllocGroupSlot()
+	resolveGroup := func(session *bt.LuaSession[B, E]) *Fields {
+		return bt.SessionGroup(session, groupSlot, resolve)
+	}
+	bridge.Field("self", bt.LuaFieldDoc{Name: "self", Type: "table", Nullable: false, Description: "Self is the acting entity's own snapshot, read without a call.", Class: "SelfSnapshot", Fields: selfSnapshotFields}, selfSnapshotHandleType.New((*SelfSnapshot)(nil)),
 		func(session *bt.LuaSession[B, E]) luascript.Value {
-			result := resolve(session).Self()
-			return selfSnapshotHandleType.New(&result)
+			result := resolveGroup(session).Self()
+			return session.NewHandle(selfSnapshotHandleType, &result)
 		})
 	bridge.Field("self_hp", bt.LuaFieldDoc{Name: "self_hp", Type: "int32", Nullable: false, Description: "SelfHP is the acting entity's current health points."}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E]) luascript.Value {
-			result := resolve(session).SelfHP()
+			result := resolveGroup(session).SelfHP()
 			return luascript.Int(int64(result))
 		})
 }
@@ -684,6 +681,10 @@ func RegisterFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSe
 // RegisterQueries wires every Queries member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
 func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Queries) {
+	groupSlot := bridge.AllocGroupSlot()
+	resolveGroup := func(session *bt.LuaSession[B, E]) *Queries {
+		return bt.SessionGroup(session, groupSlot, resolve)
+	}
 	bridge.Query("distance", bt.LuaFunctionDoc{
 		Name: "distance",
 		Parameters: []bt.LuaFunctionParamDoc{
@@ -697,7 +698,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			result, callErr := resolve(session).Distance(arg0)
+			result, callErr := resolveGroup(session).Distance(arg0)
 			if callErr != nil {
 				return luascript.Nil(), callErr
 			}
@@ -706,7 +707,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 	bridge.Query("gap_to", bt.LuaFunctionDoc{
 		Name: "gap_to",
 		Parameters: []bt.LuaFunctionParamDoc{
-			{Name: "target", Type: "table", Nullable: true, Description: "a record taken from ctx.visible() or ctx.observe().", Class: "Observed", Fields: observedFields()},
+			{Name: "target", Type: "table", Nullable: true, Description: "a record taken from ctx.visible() or ctx.observe().", Class: "Observed", Fields: observedFields},
 		},
 		Returns:     "int32",
 		Description: "GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around. Wrapping the parameter in bt.Handle asks for a record this host produced, so a leaf cannot describe an entity it never saw by writing a table.",
@@ -716,7 +717,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			result := resolve(session).GapTo(bt.NewHandle(arg0))
+			result := resolveGroup(session).GapTo(bt.NewHandle(arg0))
 			return luascript.Int(int64(result)), nil
 		})
 	bridge.Query("is_boosted", bt.LuaFunctionDoc{
@@ -732,7 +733,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			result := resolve(session).IsBoosted(Stat(arg0))
+			result := resolveGroup(session).IsBoosted(Stat(arg0))
 			return luascript.Bool(result), nil
 		})
 	bridge.Query("is_cancelled", bt.LuaFunctionDoc{
@@ -741,7 +742,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Description: "IsCancelled reports whether the host has asked the current tick to stop early, so a long survey can abandon its remaining work.",
 	}, luascript.Bool(false),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).IsCancelled(call.Context())
+			result := resolveGroup(session).IsCancelled(call.Context())
 			return luascript.Bool(result), nil
 		})
 	bridge.Query("last_order_tick", bt.LuaFunctionDoc{
@@ -751,7 +752,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Description: "LastOrderTick reports the tick an order was last issued on, or nil when the acting entity has never been given one.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).LastOrderTick()
+			result := resolveGroup(session).LastOrderTick()
 			return luaOptional(result, func(value int64) luascript.Value { return luascript.Int(int64(value)) }), nil
 		})
 	bridge.Query("observe", bt.LuaFunctionDoc{
@@ -759,12 +760,12 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Returns:      "table",
 		Nullable:     true,
 		ReturnClass:  "Observed",
-		ReturnFields: observedFields(),
+		ReturnFields: observedFields,
 		Description:  "Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.",
 	}, observedHandleType.New((*Observed)(nil)),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).Observe()
-			return luaOptionalHandle(result, observedHandleType), nil
+			result := resolveGroup(session).Observe()
+			return luaOptionalHandle(session, result, observedHandleType), nil
 		})
 	bridge.Query("scan", bt.LuaFunctionDoc{
 		Name:        "scan",
@@ -772,7 +773,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Description: "Scan sweeps every visible entity and charges the leaf for the work, so a leaf cannot sweep without bound inside its per-tick budget.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).Scan(bt.CallBudget(call))
+			result := resolveGroup(session).Scan(bt.CallBudget(call))
 			return luascript.Int(int64(result)), nil
 		})
 	bridge.Query("squad_size", bt.LuaFunctionDoc{
@@ -781,28 +782,32 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Description: "SquadSize reports how many allies share the acting entity's squad.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).SquadSize()
+			result := resolveGroup(session).SquadSize()
 			return luascript.Int(int64(result)), nil
 		})
 	bridge.Query("visible", bt.LuaFunctionDoc{
 		Name:         "visible",
 		Returns:      "list<table>",
 		ReturnClass:  "Observed",
-		ReturnFields: observedFields(),
+		ReturnFields: observedFields,
 		Description:  "Visible returns every entity the acting entity can currently see, nearest first. The list is empty when nothing is visible.",
 	}, observedListHandleType.New([]Observed(nil)),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).Visible()
-			return observedListHandleType.New(result), nil
+			result := resolveGroup(session).Visible()
+			return session.NewHandle(observedListHandleType, result), nil
 		})
 }
 
 // RegisterSquadFields wires every SquadFields member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
 func RegisterSquadFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *SquadFields) {
+	groupSlot := bridge.AllocGroupSlot()
+	resolveGroup := func(session *bt.LuaSession[B, E]) *SquadFields {
+		return bt.SessionGroup(session, groupSlot, resolve)
+	}
 	bridge.BlackboardField("leader_ref", bt.LuaFieldDoc{Name: "leader_ref", Type: "string", Nullable: false, Description: "LeaderRef is the entity the squad is currently rallying to."}, luascript.String(""),
 		func(session *bt.LuaSession[B, E]) luascript.Value {
-			result := resolve(session).LeaderRef()
+			result := resolveGroup(session).LeaderRef()
 			return luascript.String(string(result))
 		})
 }
@@ -810,13 +815,17 @@ func RegisterSquadFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.
 // RegisterSquadMethods wires every SquadMethods member onto bridge. resolve supplies the
 // group for one leaf invocation, so per-tick state stays with the session.
 func RegisterSquadMethods[E any](bridge *bt.LuaBridge[Squad, E], resolve func(*bt.LuaSession[Squad, E]) *SquadMethods) {
+	groupSlot := bridge.AllocGroupSlot()
+	resolveGroup := func(session *bt.LuaSession[Squad, E]) *SquadMethods {
+		return bt.SessionGroup(session, groupSlot, resolve)
+	}
 	bridge.BlackboardMethod("raise_alert", true, bt.LuaFunctionDoc{
 		Name:        "blackboard.raise_alert",
 		Returns:     "int32",
 		Description: "RaiseAlert records that the acting entity saw something worth sharing, and reports the squad's alert count including this one.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[Squad, E], call *bt.HostCall) (luascript.Value, error) {
-			result := resolve(session).RaiseAlert(bt.SessionBlackboardWriter(session))
+			result := resolveGroup(session).RaiseAlert(bt.SessionBlackboardWriter(session))
 			return luascript.Int(int64(result)), nil
 		})
 }
@@ -830,7 +839,7 @@ func effectFilterFromLua(value luascript.Value, argument int) (*EffectFilter, er
 	if value.IsNil() {
 		return nil, nil
 	}
-	members, err := bt.LuaRecordFields(value, "EffectFilter", effectFilterFields())
+	members, err := bt.LuaRecordFields(value, "EffectFilter", effectFilterFields)
 	if err != nil {
 		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
 	}
@@ -871,7 +880,7 @@ func modifierFilterFromLua(value luascript.Value, argument int) (*ModifierFilter
 	if value.IsNil() {
 		return nil, nil
 	}
-	members, err := bt.LuaRecordFields(value, "ModifierFilter", modifierFilterFields())
+	members, err := bt.LuaRecordFields(value, "ModifierFilter", modifierFilterFields)
 	if err != nil {
 		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
 	}

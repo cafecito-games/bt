@@ -176,7 +176,7 @@ func TestEmitRendersAnOverriddenRecordClassEverywhereItIsReached(t *testing.T) {
 
 	// Generated Go identifiers stay derived from the Go type name, so an
 	// override moves only the editor-facing surface.
-	assert.Contains(t, source, "func luaTargetFields() []bt.LuaFieldDoc {")
+	assert.Contains(t, source, "var luaTargetFields = []bt.LuaFieldDoc{")
 	assert.NotContains(t, source, `Class: "LuaTarget"`)
 	assert.NotRegexp(t, `ReturnClass: +"LuaTarget"`, source)
 }
@@ -345,7 +345,7 @@ func TestAnalyzeAllowsActionWithBlackboardWriter(t *testing.T) {
 	assert.Contains(t, source,
 		"func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSession[Squad, *World]) *Actions)")
 	assert.Contains(t, source,
-		"resolve(session).Rally(call.Context(), bt.SessionIntents(session), bt.SessionBlackboardWriter(session), bt.CallBudget(call), arg0)")
+		"resolveGroup(session).Rally(call.Context(), bt.SessionIntents(session), bt.SessionBlackboardWriter(session), bt.CallBudget(call), arg0)")
 	assert.Contains(t, source,
 		`{Name: "leader", Type: "string", Nullable: false, Description: "entity reference the squad rallies to."}`)
 }
@@ -373,4 +373,123 @@ func TestAnalyzeRejectsBlackboardWriterOnQuery(t *testing.T) {
 	_, err := Analyze("testdata/querybb", "", true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "only a blackboard method or action may write the host blackboard")
+}
+
+func TestAnalyzeDetectsValueReceiverSurfaceGroups(t *testing.T) {
+	t.Parallel()
+
+	surface, err := Analyze("testdata/valuereceiver", "", true)
+	require.NoError(t, err)
+
+	valueReceivers := map[string]bool{}
+	for _, group := range surface.Groups {
+		valueReceivers[group.GoName] = group.ValueReceiver
+	}
+	assert.Equal(t, map[string]bool{
+		"Fields":  true,
+		"Mixed":   false,
+		"Queries": false,
+	}, valueReceivers)
+}
+
+func TestEmitPoolsHandlesCachesFieldDocsAndHandlesGroupReceivers(t *testing.T) {
+	t.Parallel()
+
+	surface, err := Analyze("testdata/valuereceiver", "", true)
+	require.NoError(t, err)
+	generated, err := Emit(surface)
+	require.NoError(t, err)
+	source := string(generated)
+
+	// Value-receiver groups return by value without allocating a session cache slot.
+	assert.Contains(t, source, "func RegisterFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) Fields)")
+	assert.Contains(t, source, "result := resolve(session).Self()")
+	assert.Contains(t, source, "return session.NewHandle(itemHandleType, &result)")
+
+	// Pointer-receiver and mixed-receiver groups cache resolved pointers per session.
+	assert.Contains(t, source, "func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Queries)")
+	assert.Contains(t, source, "func RegisterMixed[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Mixed)")
+	assert.Equal(t, 2, strings.Count(source, "groupSlot := bridge.AllocGroupSlot()"))
+	assert.Equal(t, 2, strings.Count(source, "bt.SessionGroup(session, groupSlot, resolve)"))
+
+	// Record handles are pooled through session.NewHandle and call.NewHandle.
+	assert.Contains(t, source, "return session.NewHandle(itemListHandleType, result), nil")
+	assert.Contains(t, source, "return luaOptionalHandle(session, result, itemHandleType), nil")
+	assert.Contains(t, source, "func itemField(call *luascript.HostCall, value *Item, field string) luascript.Value")
+	assert.Contains(t, source, "return call.NewHandle(pointHandleType, &value.Origin)")
+	assert.Contains(t, source, "return luaOptionalHandle(call, value.Destination, pointHandleType)")
+	assert.Contains(t, source, "return call.NewHandle(itemHandleType, &records[index-1]), nil")
+	assert.Contains(t, source, "func pointField(value *Point, field string) luascript.Value")
+
+	// Field docs are cached package-level slices referenced directly by decoders.
+	assert.Contains(t, source, "var filterFields = []bt.LuaFieldDoc{")
+	assert.Contains(t, source, `bt.LuaRecordFields(value, "Filter", filterFields)`)
+	assert.NotContains(t, source, "filterFields()")
+}
+
+func TestStaleResolverTransitionMatchesOnlyPointerValueSwitch(t *testing.T) {
+	t.Parallel()
+
+	groups := map[string]Group{
+		"RegisterFields":  {GoName: "Fields", ValueReceiver: true},
+		"RegisterQueries": {GoName: "Queries", ValueReceiver: false},
+	}
+
+	// Valid pointer-to-value and value-to-pointer transitions (generic and non-generic).
+	assert.True(t, staleResolverTransition(
+		"in call to RegisterFields, type func(session *bt.LuaSession[Town, *World]) Fields of NewFields does not match inferred type func(*bt.LuaSession[Town, *World]) *Fields for func(*bt.LuaSession[B, E]) *Fields",
+		groups,
+	))
+	assert.True(t, staleResolverTransition(
+		"cannot use NewFields (value of type func(*bt.LuaSession[Town, *World]) Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+	assert.True(t, staleResolverTransition(
+		"in call to RegisterQueries, type func(*bt.LuaSession[Town, *World]) *Queries of NewQueries does not match inferred type func(*bt.LuaSession[Town, *World]) Queries for func(*bt.LuaSession[B, E]) Queries",
+		groups,
+	))
+	assert.True(t, staleResolverTransition(
+		"cannot use NewQueries (value of type func(*bt.LuaSession[Town, *World]) *Queries) as func(*bt.LuaSession[Town, *World]) Queries value in argument to RegisterQueries",
+		groups,
+	))
+
+	// Unrelated resolver errors must still fail closed.
+	assert.False(t, staleResolverTransition(
+		"cannot use NewQueries (value of type func(*bt.LuaSession[Town, *World]) int) as func(*bt.LuaSession[Town, *World]) *Queries value in argument to RegisterQueries",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use badResolver (value of type func() Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"in call to RegisterFields, type func(*bt.LuaSession[Town, *World]) int of NewFields does not match inferred type func(*bt.LuaSession[Town, *World]) *Fields for func(*bt.LuaSession[B, E]) *Fields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use 42 (untyped int constant) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+	// Mismatched LuaSession type parameters must still fail closed even when the
+	// return type matches the pointer/value transition.
+	assert.False(t, staleResolverTransition(
+		"in call to RegisterFields, type func(*bt.LuaSession[OtherTown, *World]) Fields of NewFields does not match inferred type func(*bt.LuaSession[Town, *World]) *Fields for func(*bt.LuaSession[B, E]) *Fields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use NewFields (value of type func(*bt.LuaSession[OtherTown, *World]) Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+	assert.False(t, staleResolverTransition(
+		"cannot use NewFields (value of type func(*bt.LuaSession[Town, *World], int) Fields) as func(*bt.LuaSession[Town, *World]) *Fields value in argument to RegisterFields",
+		groups,
+	))
+}
+
+func TestAnalyzeRejectsUnrelatedResolverErrorAtRegistrarCall(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/wrongresolver", "testdata/wrongresolver/surface_gen.go", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "RegisterQueries")
 }

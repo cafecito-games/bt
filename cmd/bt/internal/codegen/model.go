@@ -35,6 +35,9 @@ type Group struct {
 	// BlackboardGoName is the host blackboard type a bt.BlackboardWriter
 	// parameter pins the group to. Empty when no method writes the blackboard.
 	BlackboardGoName string
+	// ValueReceiver is set when every exported method on the group has a value
+	// receiver, so resolve can return the group by value without heap-allocating.
+	ValueReceiver bool
 }
 
 // Member is one exported method projected onto the Lua surface.

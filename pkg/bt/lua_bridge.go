@@ -148,6 +148,7 @@ type LuaSession[B, E any] struct {
 	blackboardDirty  bool
 	customData       any
 	stagedIntents    []func(env E)
+	cachedGroups     []any
 }
 
 // Blackboard returns a pointer to the staged copy of the host blackboard struct B.
@@ -195,6 +196,24 @@ func (session *LuaSession[B, E]) NewHandle(handleType *luascript.HandleType, val
 		return session.vm.NewHandle(handleType, value)
 	}
 	return handleType.New(value)
+}
+
+// SessionGroup returns the cached surface group for slot on session, calling
+// resolve once per leaf invocation when the slot is still empty.
+func SessionGroup[B, E, G any](
+	session *LuaSession[B, E],
+	slot int,
+	resolve func(*LuaSession[B, E]) G,
+) G {
+	if session != nil && slot >= 0 && slot < len(session.cachedGroups) {
+		if cached, ok := session.cachedGroups[slot].(G); ok {
+			return cached
+		}
+		value := resolve(session)
+		session.cachedGroups[slot] = value
+		return value
+	}
+	return resolve(session)
 }
 
 // StageIntent buffers a side-effect callback against E. Staged intents run in
@@ -267,6 +286,7 @@ type LuaBridge[B, E any] struct {
 	customMemoryTypes map[MemoryValueType]MemoryTypeCodec[B, E]
 
 	blackboardDescription string
+	nextGroupSlot         int
 }
 
 // NewLuaBridge constructs a LuaBridge for host blackboard B and environment E,
@@ -354,6 +374,17 @@ func (bridge *LuaBridge[B, E]) WithHostCallExecutionUnits(units uint64) *LuaBrid
 func (bridge *LuaBridge[B, E]) WithSessionHooks(hooks LuaSessionHooks[B, E]) *LuaBridge[B, E] {
 	bridge.sessionHooks = hooks
 	return bridge
+}
+
+// AllocGroupSlot reserves a per-session cache slot for a generated surface
+// group resolver on bridge.
+func (bridge *LuaBridge[B, E]) AllocGroupSlot() int {
+	if bridge == nil {
+		return -1
+	}
+	slot := bridge.nextGroupSlot
+	bridge.nextGroupSlot++
+	return slot
 }
 
 // RegisterMemoryType registers a custom domain-specific MemoryTypeCodec (for
@@ -1241,6 +1272,10 @@ func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]
 			invocation.session.stagedIntents = invocation.session.stagedIntents[:0]
 		}
 	}
+	if len(invocation.session.cachedGroups) > 0 {
+		clear(invocation.session.cachedGroups)
+		invocation.session.cachedGroups = invocation.session.cachedGroups[:0]
+	}
 	if len(invocation.contextCache) > 0 {
 		clear(invocation.contextCache)
 	}
@@ -1514,6 +1549,13 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	invocation.session.blackboardDirty = false
 	invocation.session.customData = nil
 	invocation.session.stagedIntents = invocation.session.stagedIntents[:0]
+	if bridge.nextGroupSlot > 0 {
+		if cap(invocation.session.cachedGroups) < bridge.nextGroupSlot {
+			invocation.session.cachedGroups = make([]any, bridge.nextGroupSlot)
+		} else {
+			invocation.session.cachedGroups = invocation.session.cachedGroups[:bridge.nextGroupSlot]
+		}
+	}
 	invocation.blackboardHandle = luascript.Value{}
 	invocation.hostCalls = 0
 	invocation.maxHostCalls = maxHostCalls

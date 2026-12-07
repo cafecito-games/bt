@@ -136,7 +136,7 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 	}
 	// Checked after analysis: whether an error matters depends on what this run
 	// is about to declare.
-	if err := firstForeignError(pkg, ignorePath, pendingSymbols(analyzer.surface)); err != nil {
+	if err := firstForeignError(pkg, ignorePath, analyzer.surface); err != nil {
 		return nil, err
 	}
 	for path := range analyzer.imports {
@@ -155,7 +155,12 @@ func Analyze(patternDir string, ignorePath string, requireDocs bool) (*Surface, 
 // rewritten. Errors elsewhere that report a symbol this run will define are the
 // bootstrap case: a host wires up RegisterQueries before the file declaring it
 // exists, and refusing that would make the first generation impossible.
-func firstForeignError(pkg *packages.Package, ignorePath string, pending map[string]bool) error {
+func firstForeignError(pkg *packages.Package, ignorePath string, surface *Surface) error {
+	pending := pendingSymbols(surface)
+	groupsByRegistrar := make(map[string]Group, len(surface.Groups))
+	for _, group := range surface.Groups {
+		groupsByRegistrar["Register"+group.GoName] = group
+	}
 	resolvedIgnore := ""
 	if ignorePath != "" {
 		if absolute, err := filepath.Abs(ignorePath); err == nil {
@@ -172,9 +177,116 @@ func firstForeignError(pkg *packages.Package, ignorePath string, pending map[str
 		if name, isUndefined := undefinedSymbol(packageError.Msg); isUndefined && pending[name] {
 			continue
 		}
+		if resolvedIgnore != "" && staleResolverTransition(packageError.Msg, groupsByRegistrar) {
+			continue
+		}
 		return fmt.Errorf("bt codegen: package %s has errors: %v", pkg.Name, packageError)
 	}
 	return nil
+}
+
+// staleResolverTransition reports whether a type error at a generated
+// Register<Group> call is solely due to the group switching between pointer and
+// value receivers while regenerating ignorePath. Any other call or argument
+// mismatch remains a foreign error.
+func staleResolverTransition(message string, groupsByRegistrar map[string]Group) bool {
+	if rest, found := strings.CutPrefix(message, "in call to "); found {
+		name, detail, hasComma := strings.Cut(rest, ", ")
+		group, known := groupsByRegistrar[name]
+		if !hasComma || !known {
+			return false
+		}
+		actual, expected, hasSplit := strings.Cut(detail, " does not match inferred type ")
+		if !hasSplit {
+			return false
+		}
+		actualSig, _, hasOf := strings.Cut(strings.TrimPrefix(actual, "type "), " of ")
+		expectedSig, _, hasFor := strings.Cut(expected, " for ")
+		if !hasOf || !hasFor || !strings.HasPrefix(actual, "type ") {
+			return false
+		}
+		return matchingResolverTransition(actualSig, expectedSig, group)
+	}
+	if prefix, name, found := strings.Cut(message, " value in argument to "); found {
+		group, known := groupsByRegistrar[name]
+		if !known {
+			return false
+		}
+		actual, expectedSig, hasSplit := strings.Cut(prefix, ") as ")
+		if !hasSplit {
+			return false
+		}
+		_, actualSig, hasValueType := strings.Cut(actual, "(value of type ")
+		if !hasValueType {
+			return false
+		}
+		return matchingResolverTransition(actualSig, expectedSig, group)
+	}
+	return false
+}
+
+// matchingResolverTransition reports whether actualSig and expectedSig accept
+// the exact same *LuaSession parameter type and differ only by the group's
+// pointer-vs-value return transition.
+func matchingResolverTransition(actualSig, expectedSig string, group Group) bool {
+	newReturn, oldReturn := resolverReturnTransition(group)
+	actualParam, actualOK := resolverSessionParamType(actualSig, newReturn)
+	expectedParam, expectedOK := resolverSessionParamType(expectedSig, oldReturn)
+	return actualOK && expectedOK && actualParam == expectedParam
+}
+
+// resolverSessionParamType extracts the normalized *LuaSession[...] parameter
+// type from a signature of the form "func([name ]*<pkg>.LuaSession[B, E]) <ret>".
+func resolverSessionParamType(signature, expectedReturn string) (string, bool) {
+	body, hasFunc := strings.CutPrefix(signature, "func(")
+	if !hasFunc {
+		return "", false
+	}
+	param, hasReturn := strings.CutSuffix(body, ") "+expectedReturn)
+	if !hasReturn || param == "" {
+		return "", false
+	}
+	if !strings.HasPrefix(param, "*") {
+		name, typePart, hasSpace := strings.Cut(param, " ")
+		if !hasSpace || name == "" || strings.ContainsAny(name, "*[](),") {
+			return "", false
+		}
+		param = typePart
+	}
+	if !strings.HasPrefix(param, "*") || !strings.HasSuffix(param, "]") {
+		return "", false
+	}
+	openIndex := strings.Index(param, ".LuaSession[")
+	if openIndex < 0 {
+		return "", false
+	}
+	bracketStart := openIndex + len(".LuaSession")
+	depth := 0
+	for index := bracketStart; index < len(param); index++ {
+		switch param[index] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 && index != len(param)-1 {
+				return "", false
+			}
+			if depth < 0 {
+				return "", false
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+	return param, true
+}
+
+func resolverReturnTransition(group Group) (newReturn, oldReturn string) {
+	if group.ValueReceiver {
+		return group.GoName, "*" + group.GoName
+	}
+	return "*" + group.GoName, group.GoName
 }
 
 // undefinedSymbol reads the name out of the compiler's undefined-identifier
@@ -198,6 +310,8 @@ func pendingSymbols(surface *Surface) map[string]bool {
 	pending := map[string]bool{
 		"RegisterSurfaceEnums": true,
 		"luaOptional":          true,
+		"luaOptionalHandle":    true,
+		"luaHandlePool":        true,
 		"luaList":              true,
 	}
 	for _, group := range surface.Groups {
@@ -421,6 +535,17 @@ func (a *analyzer) analyzeGroup(typeName string, kind Kind) (*Group, error) {
 		entries = append(entries, entry{name: method.Name(), method: method})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
+
+	valueReceiver := len(entries) > 0
+	for _, item := range entries {
+		if signature, isSignature := item.method.Type().(*types.Signature); isSignature && signature.Recv() != nil {
+			if _, isPointer := signature.Recv().Type().(*types.Pointer); isPointer {
+				valueReceiver = false
+				break
+			}
+		}
+	}
+	group.ValueReceiver = valueReceiver
 
 	luaNames := map[string]string{}
 	var envType, blackboardType types.Type
