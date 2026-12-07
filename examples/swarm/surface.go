@@ -245,7 +245,7 @@ type Actions struct {
 //
 // stance: the posture to adopt.
 func (a Actions) Order(stage bt.Intents[*World], stance Stance) bool {
-	stage.Do(func(world *World) {
+	bt.StageValue(stage, stance, func(world *World, stance Stance) {
 		world.Orders = append(world.Orders, string(stance))
 	})
 	return true
@@ -259,7 +259,7 @@ func (a Actions) FallBack(stage bt.Intents[*World], steps bt.Optional[int32]) bo
 	if tiles <= 0 {
 		return false
 	}
-	stage.Do(func(world *World) {
+	bt.StageValue(stage, tiles, func(world *World, tiles int32) {
 		world.FallBackSteps += tiles
 	})
 	return true
@@ -316,9 +316,9 @@ func (a Actions) Signal(stage bt.Intents[*World], request SignalRequest) bool {
 	if !matched {
 		return false
 	}
-	stage.Do(func(world *World) {
+	bt.StageValue(stage, request.Stance, func(world *World, stance Stance) {
 		world.Signals++
-		world.Orders = append(world.Orders, "signal:"+string(request.Stance))
+		world.Orders = append(world.Orders, "signal:"+string(stance))
 	})
 	return true
 }

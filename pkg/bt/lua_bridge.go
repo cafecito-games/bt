@@ -147,7 +147,7 @@ type LuaSession[B, E any] struct {
 	tickNumber       int64
 	blackboardDirty  bool
 	customData       any
-	stagedIntents    []func(env E)
+	intents          intentBuffer[E]
 	cachedGroups     []any
 }
 
@@ -220,16 +220,14 @@ func SessionGroup[B, E, G any](
 // order only when the Lua leaf returns Running or Success; they are discarded
 // on Failure or any fault.
 func (session *LuaSession[B, E]) StageIntent(apply func(env E)) {
-	if apply == nil {
+	if session == nil || apply == nil {
 		return
 	}
-	session.stagedIntents = append(session.stagedIntents, apply)
+	session.intents.stageFunc(apply)
 }
 
 func (session *LuaSession[B, E]) commitIntents() {
-	for _, apply := range session.stagedIntents {
-		apply(session.env)
-	}
+	session.intents.commit(session.env)
 }
 
 // reservedContextNames are the ctx member names the engine owns: the fields it
@@ -1264,14 +1262,7 @@ func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]
 	invocation.session.tickNumber = 0
 	invocation.session.blackboardDirty = false
 	invocation.session.customData = nil
-	if len(invocation.session.stagedIntents) > 0 {
-		clear(invocation.session.stagedIntents)
-		if cap(invocation.session.stagedIntents) > 32 {
-			invocation.session.stagedIntents = nil
-		} else {
-			invocation.session.stagedIntents = invocation.session.stagedIntents[:0]
-		}
-	}
+	invocation.session.intents.reset()
 	if len(invocation.session.cachedGroups) > 0 {
 		clear(invocation.session.cachedGroups)
 		invocation.session.cachedGroups = invocation.session.cachedGroups[:0]
@@ -1548,7 +1539,7 @@ func (node *luaLeafNode[B, E]) executeInVM(
 	invocation.session.tickNumber = tick.Number
 	invocation.session.blackboardDirty = false
 	invocation.session.customData = nil
-	invocation.session.stagedIntents = invocation.session.stagedIntents[:0]
+	invocation.session.intents.reset()
 	if bridge.nextGroupSlot > 0 {
 		if cap(invocation.session.cachedGroups) < bridge.nextGroupSlot {
 			invocation.session.cachedGroups = make([]any, bridge.nextGroupSlot)
