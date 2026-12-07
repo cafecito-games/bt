@@ -13,287 +13,11 @@ import (
 	"github.com/cafecito-games/luascript/pkg/luascript"
 )
 
-const (
-	luaWrappedLeafPrefix = "local function __bt_leaf_module(...)\n"
-	luaWrappedLeafSuffix = "\nend\n"
-
-	// luaHostBridgeTrampoline runs in trusted host-compiled Lua around every
-	// untrusted leaf module. It enforces frozen read-only proxies for ctx,
-	// ctx.blackboard, ctx.blackboard.custom, and ctx.state, validates memory
-	// argument types before crossing into Go, dispatches host callbacks through
-	// the pinned BehaviorHost handle, invalidates the blackboard proxy memo
-	// cache on any mutating call so live staged updates are immediately visible,
-	// and checks that the leaf returns a status string.
-	luaHostBridgeTrampoline = `
-return function(__data, __blackboard_data, __config, __host, __args, __probe_only)
-	local _type = type
-	local _error = error
-	local _setmetatable = setmetatable
-	local _next = next
-	local _pairs = pairs
-	local _table_sort = table.sort
-
-	local _leaf = __bt_leaf_module()
-	local _leaf_type = _type(_leaf)
-	if _leaf_type ~= "function" then
-		return nil, "not_callable:" .. _leaf_type
-	end
-	if __probe_only then
-		return "ok"
-	end
-
-	local _charge_method = __host.charge_host_call
-	local function _charge()
-		return _charge_method(__host)
-	end
-	local function _frozen_error()
-		_error("cannot modify frozen table")
-	end
-
-	local _absent_field = {}
-
-	local function _make_frozen_proxy(methods, backing_data)
-		local cache
-		if backing_data ~= nil then
-			cache = {}
-		end
-
-		local function _invalidate()
-			if cache ~= nil then
-				cache = {}
-			end
-		end
-
-		local function _lookup(_, key)
-			if cache == nil then
-				return methods[key]
-			end
-			local cached = cache[key]
-			if cached ~= nil then
-				if cached == _absent_field then
-					return nil
-				end
-				return cached
-			end
-			if _type(key) ~= "string" then
-				return nil
-			end
-			local method = methods[key]
-			if method ~= nil then
-				cache[key] = method
-				return method
-			end
-			local value = backing_data[key]
-			if value == nil then
-				cache[key] = _absent_field
-			else
-				cache[key] = value
-			end
-			return value
-		end
-
-		local function _iterate()
-			local method_keys = {}
-			local method_count = 0
-			for key in _next, methods do
-				method_count = method_count + 1
-				method_keys[method_count] = key
-			end
-			_table_sort(method_keys)
-
-			-- The backing iterator supplies sorted keys. Resolve values only
-			-- when their turn comes so method keys can be yielded first.
-			local data_next, data_state, data_key
-			if backing_data ~= nil then
-				data_next, data_state, data_key = _pairs(backing_data)
-			end
-			local data_ready = false
-			local method_index = 1
-			return function()
-				while true do
-					if data_next ~= nil and not data_ready then
-						data_key = data_next(data_state, data_key)
-						data_ready = true
-					end
-					local method_key = method_keys[method_index]
-					if method_key ~= nil and (data_key == nil or method_key <= data_key) then
-						method_index = method_index + 1
-						if method_key == data_key then
-							data_ready = false
-						end
-						return method_key, methods[method_key]
-					end
-					if data_key == nil then
-						return nil
-					end
-					data_ready = false
-					local value = _lookup(nil, data_key)
-					if value ~= nil then
-						return data_key, value
-					end
-				end
-			end
-		end
-
-		local proxy = _setmetatable({}, {
-			__index = _lookup,
-			__newindex = _frozen_error,
-			__pairs = _iterate,
-			__metatable = "frozen",
-		})
-		return proxy, _invalidate
-	end
-
-	local function _wrap_memory_get(method_name, label)
-		local method = __host[method_name]
-		return function(key)
-			if _type(key) ~= "string" then
-				_charge()
-				_error(label .. ": expected string key")
-			end
-			return method(__host, key)
-		end
-	end
-
-	local function _wrap_memory_set(method_name, on_mutate)
-		local method = __host[method_name]
-		return function(key, value)
-			if _type(key) ~= "string" then
-				_charge()
-				return false
-			end
-			local value_type = _type(value)
-			if value_type ~= "nil" and value_type ~= "boolean" and value_type ~= "number" and value_type ~= "string" then
-				_charge()
-				return false
-			end
-			local ok = method(__host, key, value)
-			if ok and on_mutate ~= nil then
-				on_mutate()
-			end
-			return ok
-		end
-	end
-
-	local function _wrap_memory_clear(method_name, on_mutate)
-		local method = __host[method_name]
-		return function(key)
-			if _type(key) ~= "string" then
-				_charge()
-				return false
-			end
-			local ok = method(__host, key)
-			if ok and on_mutate ~= nil then
-				on_mutate()
-			end
-			return ok
-		end
-	end
-
-	local function _make_memory_proxy(get_name, set_name, clear_name, label)
-		local methods = {
-			get = _wrap_memory_get(get_name, label .. ".get"),
-			set = _wrap_memory_set(set_name, nil),
-			clear = _wrap_memory_clear(clear_name, nil),
-		}
-		local proxy = _make_frozen_proxy(methods, nil)
-		return proxy
-	end
-
-	local _shared_memory = _make_memory_proxy("shared_get", "shared_set", "shared_clear", "blackboard.custom")
-	local _state_memory = _make_memory_proxy("state_get", "state_set", "state_clear", "state")
-
-	local _invalidate_blackboard = nil
-	local function _invalidate_bb()
-		if _invalidate_blackboard ~= nil then
-			_invalidate_blackboard()
-		end
-	end
-
-	local _blackboard_methods = {
-		custom = _shared_memory,
-	}
-
-	if __config.has_host_fields then
-		local read_method = __host.host_bb_read
-		_blackboard_methods.read = function()
-			return read_method(__host)
-		end
-		if __config.has_writable_host_fields then
-			_blackboard_methods.set = _wrap_memory_set("host_bb_set", _invalidate_bb)
-		end
-	else
-		_blackboard_methods.get = _wrap_memory_get("shared_get", "blackboard.get")
-		_blackboard_methods.set = _wrap_memory_set("shared_set", nil)
-		_blackboard_methods.clear = _wrap_memory_clear("shared_clear", nil)
-	end
-
-	local _bb_methods = __config.bb_method_names
-	for index = 1, #_bb_methods do
-		local name = _bb_methods[index]
-		local method = __host["bm_" .. name]
-		_blackboard_methods[name] = function(...)
-			return method(__host, ...)
-		end
-	end
-
-	local _bb_mutators = __config.bb_mutator_names
-	for index = 1, #_bb_mutators do
-		local name = _bb_mutators[index]
-		local method = __host["bm_" .. name]
-		_blackboard_methods[name] = function(...)
-			_invalidate_bb()
-			return method(__host, ...)
-		end
-	end
-
-	local _blackboard
-	_blackboard, _invalidate_blackboard = _make_frozen_proxy(_blackboard_methods, __blackboard_data)
-
-	local _context_methods = {
-		blackboard = _blackboard,
-		state = _state_memory,
-	}
-
-	local _queries = __config.query_names
-	for index = 1, #_queries do
-		local name = _queries[index]
-		local method = __host["q_" .. name]
-		_context_methods[name] = function(...)
-			return method(__host, ...)
-		end
-	end
-
-	local _actions = __config.action_names
-	for index = 1, #_actions do
-		local name = _actions[index]
-		local method = __host["a_" .. name]
-		_context_methods[name] = function(...)
-			_invalidate_bb()
-			return method(__host, ...)
-		end
-	end
-
-	local _context = _make_frozen_proxy(_context_methods, __data)
-
-	local _status = _leaf(_context, __args)
-	local _status_type = _type(_status)
-	if _status_type ~= "string" then
-		return nil, _status_type
-	end
-	return _status
-end
-`
+var (
+	luaNilResult   = []luascript.Value{luascript.Nil()}
+	luaTrueResult  = []luascript.Value{luascript.Bool(true)}
+	luaFalseResult = []luascript.Value{luascript.Bool(false)}
 )
-
-func wrapLuaLeafSource(source []byte) []byte {
-	wrapped := make([]byte, 0, len(luaWrappedLeafPrefix)+len(source)+len(luaWrappedLeafSuffix)+len(luaHostBridgeTrampoline))
-	wrapped = append(wrapped, luaWrappedLeafPrefix...)
-	wrapped = append(wrapped, source...)
-	wrapped = append(wrapped, luaWrappedLeafSuffix...)
-	wrapped = append(wrapped, luaHostBridgeTrampoline...)
-	return wrapped
-}
 
 // HostCall provides 0-based argument inspection and explicit resource charging
 // to Query, Action, and BlackboardMethod callbacks registered on a LuaBridge.
@@ -543,9 +267,6 @@ type LuaBridge[B, E any] struct {
 	customMemoryTypes map[MemoryValueType]MemoryTypeCodec[B, E]
 
 	blackboardDescription string
-
-	contextHandleType    *luascript.HandleType
-	blackboardHandleType *luascript.HandleType
 }
 
 // NewLuaBridge constructs a LuaBridge for host blackboard B and environment E,
@@ -555,7 +276,7 @@ func NewLuaBridge[B, E any]() (*LuaBridge[B, E], error) {
 	if err != nil {
 		return nil, err
 	}
-	bridge := &LuaBridge[B, E]{
+	return &LuaBridge[B, E]{
 		hostSchema:             hostSchema,
 		memoryPolicy:           MemoryPolicyStrict,
 		maxSharedKeys:          MaxSharedBlackboardKeysPerTree,
@@ -567,69 +288,22 @@ func NewLuaBridge[B, E any]() (*LuaBridge[B, E], error) {
 		actions:                make(map[string]luaActionBinding[B, E]),
 		blackboardMethods:      make(map[string]luaBlackboardMethodBinding[B, E]),
 		customMemoryTypes:      make(map[MemoryValueType]MemoryTypeCodec[B, E]),
-	}
-	contextHandleType, err := luascript.NewHandleType("BehaviorContext", luascript.HandleTypeOptions{
-		Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
-			invocation, ok := call.Receiver().(*luaInvocation[B, E])
-			if !ok {
-				return luascript.Nil(), fmt.Errorf("bt: BehaviorContext received %T receiver", call.Receiver())
-			}
-			return invocation.contextField(field), nil
-		},
-		Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
-			invocation, ok := call.Receiver().(*luaInvocation[B, E])
-			if !ok {
-				return luascript.Nil(), luascript.Nil(), fmt.Errorf("bt: BehaviorContext received %T receiver", call.Receiver())
-			}
-			return nextNamedField(invocation.contextFieldNames, previousKey), luascript.Nil(), nil
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("bt: creating context handle type: %w", err)
-	}
-	blackboardHandleType, err := luascript.NewHandleType("BehaviorBlackboard", luascript.HandleTypeOptions{
-		Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
-			invocation, ok := call.Receiver().(*luaInvocation[B, E])
-			if !ok {
-				return luascript.Nil(), fmt.Errorf("bt: BehaviorBlackboard received %T receiver", call.Receiver())
-			}
-			return invocation.blackboardField(field), nil
-		},
-		Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
-			invocation, ok := call.Receiver().(*luaInvocation[B, E])
-			if !ok {
-				return luascript.Nil(), luascript.Nil(), fmt.Errorf("bt: BehaviorBlackboard received %T receiver", call.Receiver())
-			}
-			return nextNamedField(invocation.bbFieldNames, previousKey), luascript.Nil(), nil
-		},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("bt: creating blackboard handle type: %w", err)
-	}
-	bridge.contextHandleType = contextHandleType
-	bridge.blackboardHandleType = blackboardHandleType
-	return bridge, nil
+	}, nil
 }
 
-// nextNamedField lets the proxy merge field names with method names before
-// resolving values through the same lookup path used for direct indexing.
-func nextNamedField(sortedNames []string, previousKey luascript.Value) luascript.Value {
-	index := 0
-	if !previousKey.IsNil() {
-		previousName, ok := previousKey.AsString()
-		if !ok {
-			return luascript.Nil()
-		}
-		var found bool
-		index, found = slices.BinarySearch(sortedNames, previousName)
-		if found {
-			index++
-		}
+func nextMemberIndex(sortedNames []string, previousKey luascript.Value) (int, bool) {
+	if previousKey.IsNil() {
+		return 0, true
 	}
-	if index < len(sortedNames) {
-		return luascript.String(sortedNames[index])
+	previousName, ok := previousKey.AsString()
+	if !ok {
+		return 0, false
 	}
-	return luascript.Nil()
+	index, found := slices.BinarySearch(sortedNames, previousName)
+	if found {
+		index++
+	}
+	return index, true
 }
 
 // MustNewLuaBridge calls NewLuaBridge and panics on error.
@@ -855,16 +529,6 @@ func (bridge *LuaBridge[B, E]) orderedContextFieldNames() []string {
 	return sortedKeys(bridge.contextFields)
 }
 
-func (bridge *LuaBridge[B, E]) allContextDataFieldNames() []string {
-	names := make([]string, 0, 1+len(bridge.contextFields))
-	names = append(names, "tick")
-	for name := range bridge.contextFields {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
-}
-
 func (bridge *LuaBridge[B, E]) allBlackboardDataFieldNames() []string {
 	seen := make(map[string]struct{}, len(bridge.hostSchema.orderedNames)+len(bridge.blackboardFields))
 	names := make([]string, 0, len(bridge.hostSchema.orderedNames)+len(bridge.blackboardFields))
@@ -1022,264 +686,535 @@ func (bridge *LuaBridge[B, E]) actionDocs() []LuaActionDoc {
 	return docs
 }
 
-func (bridge *LuaBridge[B, E]) buildTrampolineConfig() luascript.Value {
-	queryNames := sortedKeys(bridge.queries)
-	actionNames := sortedKeys(bridge.actions)
-	var bbMethods, bbMutators []string
-	for _, name := range sortedKeys(bridge.blackboardMethods) {
-		if bridge.blackboardMethods[name].mutates {
-			bbMutators = append(bbMutators, name)
-		} else {
-			bbMethods = append(bbMethods, name)
+// compiledLuaBridge is the immutable compile-time snapshot of a LuaBridge used
+// by compiled Lua leaves. Its handle types and pre-sorted member lists are
+// shared across concurrent LuaRuntimes, while each LuaRuntime pins its own
+// dot-callable method bindings in a boundLuaBridge.
+type compiledLuaBridge[B, E any] struct {
+	bridge                *LuaBridge[B, E]
+	hasHostFields         bool
+	hasWritableHostFields bool
+	hasBlackboardHandle   bool
+	contextMemberNames    []string
+	blackboardFieldNames  []string
+	blackboardMemberNames []string
+	contextHandleType     *luascript.HandleType
+	blackboardHandleType  *luascript.HandleType
+}
+
+// boundLuaBridge holds the per-LuaRuntime pinned dot-callable functions and
+// frozen memory scope tables for one compiledLuaBridge. Because a LuaRuntime
+// runs one leaf invocation at a time, pinned callbacks dispatch through active
+// without allocating per-call Lua closures.
+type boundLuaBridge[B, E any] struct {
+	active            *luaInvocation[B, E]
+	contextMethods    map[string]luascript.Value
+	blackboardMethods map[string]luascript.Value
+	sharedScope       luascript.Value
+	stateScope        luascript.Value
+	staticBlackboard  luascript.Value
+}
+
+func (bridge *LuaBridge[B, E]) compile() (*compiledLuaBridge[B, E], error) {
+	hasHostFields := bridge.hasHostBlackboardFields()
+	hasWritableHostFields := bridge.hostSchema.hasWritable
+	hasBlackboardHandle := hasHostFields || len(bridge.blackboardMethods) > 0
+
+	contextMemberSet := make(map[string]struct{}, 3+len(bridge.contextFields)+len(bridge.queries)+len(bridge.actions))
+	contextMemberSet["blackboard"] = struct{}{}
+	contextMemberSet["state"] = struct{}{}
+	contextMemberSet["tick"] = struct{}{}
+	for name := range bridge.contextFields {
+		contextMemberSet[name] = struct{}{}
+	}
+	for name := range bridge.queries {
+		contextMemberSet[name] = struct{}{}
+	}
+	for name := range bridge.actions {
+		contextMemberSet[name] = struct{}{}
+	}
+	contextMemberNames := sortedKeys(contextMemberSet)
+
+	blackboardFieldNames := bridge.allBlackboardDataFieldNames()
+	blackboardMemberSet := make(map[string]struct{}, 4+len(bridge.blackboardMethods)+len(blackboardFieldNames))
+	blackboardMemberSet["custom"] = struct{}{}
+	if hasHostFields {
+		blackboardMemberSet["read"] = struct{}{}
+		if hasWritableHostFields {
+			blackboardMemberSet["set"] = struct{}{}
+		}
+	} else {
+		blackboardMemberSet["get"] = struct{}{}
+		blackboardMemberSet["set"] = struct{}{}
+		blackboardMemberSet["clear"] = struct{}{}
+	}
+	for name := range bridge.blackboardMethods {
+		blackboardMemberSet[name] = struct{}{}
+	}
+	for _, name := range blackboardFieldNames {
+		blackboardMemberSet[name] = struct{}{}
+	}
+	blackboardMemberNames := sortedKeys(blackboardMemberSet)
+
+	compiled := &compiledLuaBridge[B, E]{
+		bridge:                bridge,
+		hasHostFields:         hasHostFields,
+		hasWritableHostFields: hasWritableHostFields,
+		hasBlackboardHandle:   hasBlackboardHandle,
+		contextMemberNames:    contextMemberNames,
+		blackboardFieldNames:  blackboardFieldNames,
+		blackboardMemberNames: blackboardMemberNames,
+	}
+
+	contextHandleType, err := luascript.NewHandleType("BehaviorContext", luascript.HandleTypeOptions{
+		Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+			invocation, ok := call.Receiver().(*luaInvocation[B, E])
+			if !ok || invocation == nil {
+				return luascript.Nil(), fmt.Errorf("bt: BehaviorContext received %T receiver", call.Receiver())
+			}
+			return invocation.contextMember(field), nil
+		},
+		Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+			invocation, ok := call.Receiver().(*luaInvocation[B, E])
+			if !ok || invocation == nil {
+				return luascript.Nil(), luascript.Nil(), fmt.Errorf("bt: BehaviorContext received %T receiver", call.Receiver())
+			}
+			index, valid := nextMemberIndex(compiled.contextMemberNames, previousKey)
+			if !valid {
+				return luascript.Nil(), luascript.Nil(), nil
+			}
+			for ; index < len(compiled.contextMemberNames); index++ {
+				name := compiled.contextMemberNames[index]
+				value := invocation.contextMember(name)
+				if !value.IsNil() {
+					return luascript.String(name), value, nil
+				}
+			}
+			return luascript.Nil(), luascript.Nil(), nil
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bt: creating context handle type: %w", err)
+	}
+	compiled.contextHandleType = contextHandleType
+
+	if hasBlackboardHandle {
+		blackboardHandleType, bbErr := luascript.NewHandleType("BehaviorBlackboard", luascript.HandleTypeOptions{
+			Index: func(call *luascript.HostCall, field string) (luascript.Value, error) {
+				invocation, ok := call.Receiver().(*luaInvocation[B, E])
+				if !ok || invocation == nil {
+					return luascript.Nil(), fmt.Errorf("bt: BehaviorBlackboard received %T receiver", call.Receiver())
+				}
+				return invocation.blackboardMember(field), nil
+			},
+			Iterate: func(call *luascript.HostCall, previousKey luascript.Value) (luascript.Value, luascript.Value, error) {
+				invocation, ok := call.Receiver().(*luaInvocation[B, E])
+				if !ok || invocation == nil {
+					return luascript.Nil(), luascript.Nil(), fmt.Errorf("bt: BehaviorBlackboard received %T receiver", call.Receiver())
+				}
+				index, valid := nextMemberIndex(compiled.blackboardMemberNames, previousKey)
+				if !valid {
+					return luascript.Nil(), luascript.Nil(), nil
+				}
+				for ; index < len(compiled.blackboardMemberNames); index++ {
+					name := compiled.blackboardMemberNames[index]
+					value := invocation.blackboardMember(name)
+					if !value.IsNil() {
+						return luascript.String(name), value, nil
+					}
+				}
+				return luascript.Nil(), luascript.Nil(), nil
+			},
+		})
+		if bbErr != nil {
+			return nil, fmt.Errorf("bt: creating blackboard handle type: %w", bbErr)
+		}
+		compiled.blackboardHandleType = blackboardHandleType
+	}
+
+	return compiled, nil
+}
+
+func pinOnVM(instance *luascript.VM, value luascript.Value) luascript.Value {
+	if instance == nil || value.IsNil() {
+		return value
+	}
+	pinned, err := instance.Pin(value)
+	if err != nil {
+		return value
+	}
+	return pinned
+}
+
+func (compiled *compiledLuaBridge[B, E]) bindToRuntime(runtime *LuaRuntime) *boundLuaBridge[B, E] {
+	if runtime.lastBoundKey == compiled {
+		if bound, ok := runtime.lastBoundValue.(*boundLuaBridge[B, E]); ok {
+			return bound
 		}
 	}
-	return luascript.FrozenTable(map[string]luascript.Value{
-		"has_host_fields":          luascript.Bool(bridge.hasHostBlackboardFields()),
-		"has_writable_host_fields": luascript.Bool(bridge.hostSchema.hasWritable),
-		"query_names":              luaFrozenStringList(queryNames),
-		"action_names":             luaFrozenStringList(actionNames),
-		"bb_method_names":          luaFrozenStringList(bbMethods),
-		"bb_mutator_names":         luaFrozenStringList(bbMutators),
-	})
-}
-
-func luaFrozenStringList(names []string) luascript.Value {
-	values := make([]luascript.Value, len(names))
-	for index, name := range names {
-		values[index] = luascript.String(name)
+	if runtime.boundBridges != nil {
+		if existing, ok := runtime.boundBridges[compiled]; ok {
+			if bound, typed := existing.(*boundLuaBridge[B, E]); typed {
+				runtime.lastBoundKey = compiled
+				runtime.lastBoundValue = bound
+				return bound
+			}
+		}
 	}
-	return luascript.FrozenList(values)
+
+	canCache := len(runtime.boundBridges) < maxBoundBridgesPerRuntime
+	if canCache {
+		runtime.pinHandleType(compiled.contextHandleType)
+		if compiled.blackboardHandleType != nil {
+			runtime.pinHandleType(compiled.blackboardHandleType)
+		}
+	}
+	var pinVM *luascript.VM
+	if canCache {
+		pinVM = runtime.vm
+	}
+	bound := compiled.newBoundBridge(pinVM)
+	if canCache {
+		if runtime.boundBridges == nil {
+			runtime.boundBridges = make(map[any]any, 4)
+		}
+		runtime.boundBridges[compiled] = bound
+		runtime.lastBoundKey = compiled
+		runtime.lastBoundValue = bound
+	}
+	return bound
 }
 
-// buildHostHandleType constructs the reusable HandleType that hoists all host
-// callbacks out of the per-leaf call path. Its frozen method table and
-// GoFunctions are built once and pinned on each LuaRuntime's VM.
-func (bridge *LuaBridge[B, E]) buildHostHandleType() (*luascript.HandleType, error) {
-	extractInvocation := func(call *luascript.HostCall) (*luaInvocation[B, E], error) {
-		invocation, ok := call.Receiver().(*luaInvocation[B, E])
-		if !ok || invocation == nil {
-			return nil, fmt.Errorf("bt: BehaviorHost received %T receiver", call.Receiver())
+func (compiled *compiledLuaBridge[B, E]) newBoundBridge(pinVM *luascript.VM) *boundLuaBridge[B, E] {
+	bridge := compiled.bridge
+	bound := &boundLuaBridge[B, E]{}
+
+	activeInvocation := func(functionName string) (*luaInvocation[B, E], error) {
+		invocation := bound.active
+		if invocation == nil {
+			return nil, fmt.Errorf("bt: %s called outside active Lua invocation", functionName)
 		}
 		return invocation, nil
 	}
 
-	makeMemoryGet := func(prefix string, selectScope func(*luaInvocation[B, E]) *stagedMemoryScope) luascript.HostFunc {
-		return func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
+	makeMemoryGet := func(prefix string, selectScope func(*luaInvocation[B, E]) *stagedMemoryScope) luascript.Value {
+		functionName := prefix + ".get"
+		return pinOnVM(pinVM, luascript.Func(functionName, func(call *luascript.HostCall) ([]luascript.Value, error) {
+			invocation, err := activeInvocation(functionName)
 			if err != nil {
 				return nil, err
 			}
 			if err := invocation.accountHostCall(call); err != nil {
 				return nil, err
 			}
-			key, argErr := call.ArgString(1)
+			key, argErr := call.ArgString(0)
 			if argErr != nil {
-				return nil, fmt.Errorf("%s.get: expected string key", prefix)
+				return nil, fmt.Errorf("%s: expected string key", functionName)
 			}
 			value, present, readErr := selectScope(invocation).read(key)
 			if readErr != nil {
-				return nil, fmt.Errorf("%s.get: %w", prefix, readErr)
+				return nil, fmt.Errorf("%s: %w", functionName, readErr)
 			}
 			if !present {
-				return []luascript.Value{luascript.Nil()}, nil
+				return luaNilResult, nil
 			}
 			if value.Type.IsBuiltin() {
-				return []luascript.Value{builtinMemoryValueToLua(value)}, nil
+				return invocation.returnSingle(builtinMemoryValueToLua(value)), nil
 			}
 			if codec, isCustom := bridge.customMemoryTypes[value.Type]; isCustom {
-				luaVal, valid := codec.ToLua(invocation.session, value)
+				luaValue, valid := codec.ToLua(&invocation.session, value)
 				if !valid {
-					return []luascript.Value{luascript.Nil()}, nil
+					return luaNilResult, nil
 				}
-				return []luascript.Value{luaVal}, nil
+				return invocation.returnSingle(luaValue), nil
 			}
-			return []luascript.Value{luascript.Nil()}, nil
-		}
+			return luaNilResult, nil
+		}))
 	}
 
-	makeMemorySet := func(selectScope func(*luaInvocation[B, E]) *stagedMemoryScope) luascript.HostFunc {
-		return func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
+	makeMemorySet := func(prefix string, selectScope func(*luaInvocation[B, E]) *stagedMemoryScope) luascript.Value {
+		functionName := prefix + ".set"
+		return pinOnVM(pinVM, luascript.Func(functionName, func(call *luascript.HostCall) ([]luascript.Value, error) {
+			invocation, err := activeInvocation(functionName)
 			if err != nil {
 				return nil, err
 			}
 			if err := invocation.accountHostCall(call); err != nil {
 				return nil, err
 			}
-			key, argErr := call.ArgString(1)
+			key, argErr := call.ArgString(0)
 			if argErr != nil {
-				return []luascript.Value{luascript.Bool(false)}, nil
+				return luaFalseResult, nil
 			}
 			scope := selectScope(invocation)
 			declaration, declared := scope.declaration(key)
-			rawValue := call.Arg(2)
+			rawValue := call.Arg(1)
 			if rawValue.IsNil() {
-				return []luascript.Value{luascript.Bool(scope.clearKey(key))}, nil
+				return luaBoolResult(scope.clearKey(key)), nil
 			}
 			if !declared {
 				if scope.policy != MemoryPolicyBoundedDynamic {
-					return []luascript.Value{luascript.Bool(false)}, nil
+					return luaFalseResult, nil
 				}
-				dynamicVal, ok := decodeDynamicLuaMemoryValue(rawValue)
+				dynamicValue, ok := decodeDynamicLuaMemoryValue(rawValue)
 				if !ok {
-					return []luascript.Value{luascript.Bool(false)}, nil
+					return luaFalseResult, nil
 				}
-				return []luascript.Value{luascript.Bool(scope.write(key, dynamicVal))}, nil
+				return luaBoolResult(scope.write(key, dynamicValue)), nil
 			}
-			encoded, ok := bridge.decodeDeclaredLuaMemoryValue(invocation.session, declaration.Type, rawValue)
+			encoded, ok := bridge.decodeDeclaredLuaMemoryValue(&invocation.session, declaration.Type, rawValue)
 			if !ok {
-				return []luascript.Value{luascript.Bool(false)}, nil
+				return luaFalseResult, nil
 			}
-			return []luascript.Value{luascript.Bool(scope.write(key, encoded))}, nil
-		}
+			return luaBoolResult(scope.write(key, encoded)), nil
+		}))
 	}
 
-	makeMemoryClear := func(selectScope func(*luaInvocation[B, E]) *stagedMemoryScope) luascript.HostFunc {
-		return func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
+	makeMemoryClear := func(prefix string, selectScope func(*luaInvocation[B, E]) *stagedMemoryScope) luascript.Value {
+		functionName := prefix + ".clear"
+		return pinOnVM(pinVM, luascript.Func(functionName, func(call *luascript.HostCall) ([]luascript.Value, error) {
+			invocation, err := activeInvocation(functionName)
 			if err != nil {
 				return nil, err
 			}
 			if err := invocation.accountHostCall(call); err != nil {
 				return nil, err
 			}
-			key, argErr := call.ArgString(1)
+			key, argErr := call.ArgString(0)
 			if argErr != nil {
-				return []luascript.Value{luascript.Bool(false)}, nil
+				return luaFalseResult, nil
 			}
-			return []luascript.Value{luascript.Bool(selectScope(invocation).clearKey(key))}, nil
-		}
+			return luaBoolResult(selectScope(invocation).clearKey(key)), nil
+		}))
 	}
 
-	methods := map[string]luascript.HostFunc{
-		"charge_host_call": func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
-			if err != nil {
-				return nil, err
-			}
-			if err := invocation.accountHostCall(call); err != nil {
-				return nil, err
-			}
-			return nil, nil
-		},
-		"shared_get":   makeMemoryGet("blackboard.custom", func(inv *luaInvocation[B, E]) *stagedMemoryScope { return inv.stagedShared }),
-		"shared_set":   makeMemorySet(func(inv *luaInvocation[B, E]) *stagedMemoryScope { return inv.stagedShared }),
-		"shared_clear": makeMemoryClear(func(inv *luaInvocation[B, E]) *stagedMemoryScope { return inv.stagedShared }),
-		"state_get":    makeMemoryGet("state", func(inv *luaInvocation[B, E]) *stagedMemoryScope { return inv.stagedState }),
-		"state_set":    makeMemorySet(func(inv *luaInvocation[B, E]) *stagedMemoryScope { return inv.stagedState }),
-		"state_clear":  makeMemoryClear(func(inv *luaInvocation[B, E]) *stagedMemoryScope { return inv.stagedState }),
-	}
+	selectShared := func(invocation *luaInvocation[B, E]) *stagedMemoryScope { return &invocation.stagedShared }
+	selectState := func(invocation *luaInvocation[B, E]) *stagedMemoryScope { return &invocation.stagedState }
 
-	if bridge.hasHostBlackboardFields() {
-		methods["host_bb_read"] = func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
-			if err != nil {
-				return nil, err
-			}
-			if err := invocation.accountHostCall(call); err != nil {
-				return nil, err
-			}
-			return []luascript.Value{invocation.buildBlackboardSnapshot()}, nil
-		}
-		if bridge.hostSchema.hasWritable {
-			methods["host_bb_set"] = func(call *luascript.HostCall) ([]luascript.Value, error) {
-				invocation, err := extractInvocation(call)
+	sharedGet := makeMemoryGet("blackboard.custom", selectShared)
+	sharedSet := makeMemorySet("blackboard.custom", selectShared)
+	sharedClear := makeMemoryClear("blackboard.custom", selectShared)
+	bound.sharedScope = pinOnVM(pinVM, luascript.FrozenTable(map[string]luascript.Value{
+		"get":   sharedGet,
+		"set":   sharedSet,
+		"clear": sharedClear,
+	}))
+
+	stateGet := makeMemoryGet("state", selectState)
+	stateSet := makeMemorySet("state", selectState)
+	stateClear := makeMemoryClear("state", selectState)
+	bound.stateScope = pinOnVM(pinVM, luascript.FrozenTable(map[string]luascript.Value{
+		"get":   stateGet,
+		"set":   stateSet,
+		"clear": stateClear,
+	}))
+
+	if !compiled.hasBlackboardHandle {
+		blackboardGet := makeMemoryGet("blackboard", selectShared)
+		bound.staticBlackboard = pinOnVM(pinVM, luascript.FrozenTable(map[string]luascript.Value{
+			"custom": bound.sharedScope,
+			"get":    blackboardGet,
+			"set":    sharedSet,
+			"clear":  sharedClear,
+		}))
+	} else {
+		blackboardMethods := make(map[string]luascript.Value, 3+len(bridge.blackboardMethods))
+		if compiled.hasHostFields {
+			blackboardMethods["read"] = pinOnVM(pinVM, luascript.Func("blackboard.read", func(call *luascript.HostCall) ([]luascript.Value, error) {
+				invocation, err := activeInvocation("blackboard.read")
 				if err != nil {
 					return nil, err
 				}
 				if err := invocation.accountHostCall(call); err != nil {
 					return nil, err
 				}
-				fieldName, argErr := call.ArgString(1)
-				if argErr != nil {
-					return []luascript.Value{luascript.Bool(false)}, nil
-				}
-				hostField, exists := bridge.hostSchema.fields[fieldName]
-				if !exists || hostField.readonly || hostField.write == nil {
-					return []luascript.Value{luascript.Bool(false)}, nil
-				}
-				if !hostField.write(invocation.session.stagedBlackboard, call.Arg(2)) {
-					return []luascript.Value{luascript.Bool(false)}, nil
-				}
-				invocation.session.blackboardDirty = true
-				return []luascript.Value{luascript.Bool(true)}, nil
+				return invocation.returnSingle(invocation.buildBlackboardSnapshot()), nil
+			}))
+			if compiled.hasWritableHostFields {
+				blackboardMethods["set"] = pinOnVM(pinVM, luascript.Func("blackboard.set", func(call *luascript.HostCall) ([]luascript.Value, error) {
+					invocation, err := activeInvocation("blackboard.set")
+					if err != nil {
+						return nil, err
+					}
+					if err := invocation.accountHostCall(call); err != nil {
+						return nil, err
+					}
+					fieldName, argErr := call.ArgString(0)
+					if argErr != nil {
+						return luaFalseResult, nil
+					}
+					hostField, exists := bridge.hostSchema.fields[fieldName]
+					if !exists || hostField.readonly || hostField.write == nil {
+						return luaFalseResult, nil
+					}
+					if !hostField.write(invocation.session.stagedBlackboard, call.Arg(1)) {
+						return luaFalseResult, nil
+					}
+					invocation.session.blackboardDirty = true
+					invocation.clearBlackboardCache()
+					return luaTrueResult, nil
+				}))
 			}
+		} else {
+			blackboardMethods["get"] = makeMemoryGet("blackboard", selectShared)
+			blackboardMethods["set"] = sharedSet
+			blackboardMethods["clear"] = sharedClear
 		}
+		for _, name := range sortedKeys(bridge.blackboardMethods) {
+			binding := bridge.blackboardMethods[name]
+			methodFn := binding.fn
+			mutates := binding.mutates
+			functionName := "blackboard." + name
+			blackboardMethods[name] = pinOnVM(pinVM, luascript.Func(functionName, func(call *luascript.HostCall) ([]luascript.Value, error) {
+				invocation, err := activeInvocation(functionName)
+				if err != nil {
+					return nil, err
+				}
+				if err := invocation.accountHostCall(call); err != nil {
+					return nil, err
+				}
+				if mutates {
+					invocation.clearBlackboardCache()
+				}
+				invocation.hostCall = HostCall{raw: call, offset: 0}
+				value, callErr := methodFn(&invocation.session, &invocation.hostCall)
+				invocation.hostCall = HostCall{}
+				if callErr != nil {
+					return nil, callErr
+				}
+				return invocation.returnSingle(value), nil
+			}))
+		}
+		bound.blackboardMethods = blackboardMethods
 	}
 
-	for _, name := range sortedKeys(bridge.queries) {
-		queryFn := bridge.queries[name].fn
-		methods["q_"+name] = func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
-			if err != nil {
-				return nil, err
-			}
-			if err := invocation.accountHostCall(call); err != nil {
-				return nil, err
-			}
-			hostCall := HostCall{raw: call, offset: 1}
-			value, err := queryFn(invocation.session, &hostCall)
-			if err != nil {
-				return nil, err
-			}
-			return []luascript.Value{value}, nil
+	if len(bridge.queries) > 0 || len(bridge.actions) > 0 {
+		contextMethods := make(map[string]luascript.Value, len(bridge.queries)+len(bridge.actions))
+		for _, name := range sortedKeys(bridge.queries) {
+			queryFn := bridge.queries[name].fn
+			functionName := "ctx." + name
+			contextMethods[name] = pinOnVM(pinVM, luascript.Func(functionName, func(call *luascript.HostCall) ([]luascript.Value, error) {
+				invocation, err := activeInvocation(functionName)
+				if err != nil {
+					return nil, err
+				}
+				if err := invocation.accountHostCall(call); err != nil {
+					return nil, err
+				}
+				invocation.hostCall = HostCall{raw: call, offset: 0}
+				value, callErr := queryFn(&invocation.session, &invocation.hostCall)
+				invocation.hostCall = HostCall{}
+				if callErr != nil {
+					return nil, callErr
+				}
+				return invocation.returnSingle(value), nil
+			}))
 		}
-	}
-	for _, name := range sortedKeys(bridge.actions) {
-		actionFn := bridge.actions[name].fn
-		methods["a_"+name] = func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
-			if err != nil {
-				return nil, err
-			}
-			if err := invocation.accountHostCall(call); err != nil {
-				return nil, err
-			}
-			hostCall := HostCall{raw: call, offset: 1}
-			value, err := actionFn(invocation.session, &hostCall)
-			if err != nil {
-				return nil, err
-			}
-			return []luascript.Value{value}, nil
+		for _, name := range sortedKeys(bridge.actions) {
+			actionFn := bridge.actions[name].fn
+			functionName := "ctx." + name
+			contextMethods[name] = pinOnVM(pinVM, luascript.Func(functionName, func(call *luascript.HostCall) ([]luascript.Value, error) {
+				invocation, err := activeInvocation(functionName)
+				if err != nil {
+					return nil, err
+				}
+				if err := invocation.accountHostCall(call); err != nil {
+					return nil, err
+				}
+				invocation.clearBlackboardCache()
+				invocation.hostCall = HostCall{raw: call, offset: 0}
+				value, callErr := actionFn(&invocation.session, &invocation.hostCall)
+				invocation.hostCall = HostCall{}
+				if callErr != nil {
+					return nil, callErr
+				}
+				return invocation.returnSingle(value), nil
+			}))
 		}
-	}
-	for _, name := range sortedKeys(bridge.blackboardMethods) {
-		methodFn := bridge.blackboardMethods[name].fn
-		methods["bm_"+name] = func(call *luascript.HostCall) ([]luascript.Value, error) {
-			invocation, err := extractInvocation(call)
-			if err != nil {
-				return nil, err
-			}
-			if err := invocation.accountHostCall(call); err != nil {
-				return nil, err
-			}
-			hostCall := HostCall{raw: call, offset: 1}
-			value, err := methodFn(invocation.session, &hostCall)
-			if err != nil {
-				return nil, err
-			}
-			return []luascript.Value{value}, nil
-		}
+		bound.contextMethods = contextMethods
 	}
 
-	return luascript.NewHandleType("BehaviorHost", luascript.HandleTypeOptions{
-		Methods: methods,
-	})
+	return bound
+}
+
+func luaBoolResult(value bool) []luascript.Value {
+	if value {
+		return luaTrueResult
+	}
+	return luaFalseResult
 }
 
 type luaInvocation[B, E any] struct {
-	bridge            *LuaBridge[B, E]
-	session           *LuaSession[B, E]
-	contextFieldNames []string
-	bbFieldNames      []string
-	contextCache      map[string]luascript.Value
-
-	stagedShared     *stagedMemoryScope
-	stagedState      *stagedMemoryScope
+	bridge           *LuaBridge[B, E]
+	compiled         *compiledLuaBridge[B, E]
+	bound            *boundLuaBridge[B, E]
+	stagedData       B
+	session          LuaSession[B, E]
+	contextCache     map[string]luascript.Value
+	blackboardCache  map[string]luascript.Value
+	blackboardHandle luascript.Value
+	stagedShared     stagedMemoryScope
+	stagedState      stagedMemoryScope
+	callArgs         [2]luascript.Value
+	resultBuffer     [2]luascript.Value
+	singleResult     [1]luascript.Value
+	hostCall         HostCall
 	hostCalls        int
 	maxHostCalls     int
 	fatalFaultReason LuaFaultReason
 	fatalFaultDetail string
+}
+
+func (invocation *luaInvocation[B, E]) returnSingle(value luascript.Value) []luascript.Value {
+	invocation.singleResult[0] = value
+	return invocation.singleResult[:1]
+}
+
+func (invocation *luaInvocation[B, E]) clearBlackboardCache() {
+	if len(invocation.blackboardCache) > 0 {
+		clear(invocation.blackboardCache)
+	}
+}
+
+func (invocation *luaInvocation[B, E]) cleanup(boundBridge *boundLuaBridge[B, E]) {
+	boundBridge.active = nil
+	invocation.bridge = nil
+	invocation.compiled = nil
+	invocation.bound = nil
+	var zeroData B
+	invocation.stagedData = zeroData
+	var zeroEnv E
+	invocation.session.vm = nil
+	invocation.session.stagedBlackboard = nil
+	invocation.session.env = zeroEnv
+	invocation.session.tickNumber = 0
+	invocation.session.blackboardDirty = false
+	invocation.session.customData = nil
+	if len(invocation.session.stagedIntents) > 0 {
+		clear(invocation.session.stagedIntents)
+		if cap(invocation.session.stagedIntents) > 32 {
+			invocation.session.stagedIntents = nil
+		} else {
+			invocation.session.stagedIntents = invocation.session.stagedIntents[:0]
+		}
+	}
+	if len(invocation.contextCache) > 0 {
+		clear(invocation.contextCache)
+	}
+	if len(invocation.blackboardCache) > 0 {
+		clear(invocation.blackboardCache)
+	}
+	invocation.blackboardHandle = luascript.Value{}
+	invocation.stagedShared.resetRefs()
+	invocation.stagedState.resetRefs()
+	invocation.callArgs = [2]luascript.Value{}
+	invocation.resultBuffer = [2]luascript.Value{}
+	invocation.singleResult = [1]luascript.Value{}
+	invocation.hostCall = HostCall{}
+	invocation.hostCalls = 0
+	invocation.maxHostCalls = 0
+	invocation.fatalFaultReason = ""
+	invocation.fatalFaultDetail = ""
 }
 
 func (invocation *luaInvocation[B, E]) accountHostCall(call *luascript.HostCall) error {
@@ -1297,18 +1232,42 @@ func (invocation *luaInvocation[B, E]) accountHostCall(call *luascript.HostCall)
 	return nil
 }
 
+func (invocation *luaInvocation[B, E]) blackboardValue() luascript.Value {
+	if !invocation.compiled.hasBlackboardHandle {
+		return invocation.bound.staticBlackboard
+	}
+	if !invocation.blackboardHandle.IsNil() {
+		return invocation.blackboardHandle
+	}
+	handle := invocation.session.vm.NewHandle(invocation.compiled.blackboardHandleType, invocation)
+	invocation.blackboardHandle = handle
+	return handle
+}
+
+func (invocation *luaInvocation[B, E]) contextMember(name string) luascript.Value {
+	switch name {
+	case "tick":
+		return luascript.Int(invocation.session.tickNumber)
+	case "blackboard":
+		return invocation.blackboardValue()
+	case "state":
+		return invocation.bound.stateScope
+	}
+	if method, ok := invocation.bound.contextMethods[name]; ok {
+		return method
+	}
+	return invocation.contextField(name)
+}
+
 func (invocation *luaInvocation[B, E]) contextField(name string) luascript.Value {
 	if cached, ok := invocation.contextCache[name]; ok {
 		return cached
 	}
-	var resolved luascript.Value
-	if name == "tick" {
-		resolved = luascript.Int(invocation.session.tickNumber)
-	} else if binding, exists := invocation.bridge.contextFields[name]; exists {
-		resolved = binding.resolve(invocation.session)
-	} else {
+	binding, exists := invocation.bridge.contextFields[name]
+	if !exists {
 		return luascript.Nil()
 	}
+	resolved := binding.resolve(&invocation.session)
 	if invocation.contextCache == nil {
 		invocation.contextCache = make(map[string]luascript.Value, 8)
 	}
@@ -1316,12 +1275,29 @@ func (invocation *luaInvocation[B, E]) contextField(name string) luascript.Value
 	return resolved
 }
 
+func (invocation *luaInvocation[B, E]) blackboardMember(name string) luascript.Value {
+	if name == "custom" {
+		return invocation.bound.sharedScope
+	}
+	if method, ok := invocation.bound.blackboardMethods[name]; ok {
+		return method
+	}
+	return invocation.blackboardField(name)
+}
+
 // blackboardField reads live staged fields from session.stagedBlackboard (or
-// computed BlackboardField resolvers) so cache invalidation after a mutation
-// immediately serves updated values.
+// memoized computed BlackboardField resolvers invalidated on mutating calls).
 func (invocation *luaInvocation[B, E]) blackboardField(name string) luascript.Value {
 	if computed, isComputed := invocation.bridge.blackboardFields[name]; isComputed {
-		return computed.resolve(invocation.session)
+		if cached, ok := invocation.blackboardCache[name]; ok {
+			return cached
+		}
+		resolved := computed.resolve(&invocation.session)
+		if invocation.blackboardCache == nil {
+			invocation.blackboardCache = make(map[string]luascript.Value, 4)
+		}
+		invocation.blackboardCache[name] = resolved
+		return resolved
 	}
 	if hostField, isHost := invocation.bridge.hostSchema.fields[name]; isHost {
 		return hostField.read(invocation.session.stagedBlackboard)
@@ -1330,7 +1306,7 @@ func (invocation *luaInvocation[B, E]) blackboardField(name string) luascript.Va
 }
 
 func (invocation *luaInvocation[B, E]) buildBlackboardSnapshot() luascript.Value {
-	names := invocation.bbFieldNames
+	names := invocation.compiled.blackboardFieldNames
 	fields := make(map[string]luascript.Value, len(names))
 	for _, name := range names {
 		fields[name] = invocation.blackboardField(name)
@@ -1338,98 +1314,98 @@ func (invocation *luaInvocation[B, E]) buildBlackboardSnapshot() luascript.Value
 	return luascript.FrozenTable(fields)
 }
 
-func (bridge *LuaBridge[B, E]) buildProbeContext(
-	stateSchema *compiledMemorySchema,
-) (luascript.Value, luascript.Value, luascript.Value, luascript.Value) {
-	probeDataMap := map[string]luascript.Value{
-		"tick": luascript.Int(0),
-	}
-	for _, name := range bridge.orderedContextFieldNames() {
-		probeDataMap[name] = bridge.contextFields[name].probe
-	}
-
-	probeBlackboardData := luascript.Nil()
-	probeBBSnapshotMap := map[string]luascript.Value{}
-	if bridge.hasHostBlackboardFields() {
-		for _, name := range bridge.allBlackboardDataFieldNames() {
-			if computed, isComputed := bridge.blackboardFields[name]; isComputed {
-				probeBBSnapshotMap[name] = computed.probe
-				continue
-			}
-			if hostField, isHost := bridge.hostSchema.fields[name]; isHost {
-				probeBBSnapshotMap[name] = hostField.probe
-			}
-		}
-		probeBlackboardData = luascript.FrozenTable(probeBBSnapshotMap)
-	}
-	probeBBSnapshot := luascript.FrozenTable(probeBBSnapshotMap)
-
+func (compiled *compiledLuaBridge[B, E]) buildProbeContext(stateSchema *compiledMemorySchema) luascript.Value {
+	bridge := compiled.bridge
 	chargeUnits := bridge.hostCallExecutionUnits
-	noopBool := func(call *luascript.HostCall) ([]luascript.Value, error) {
+	noopBool := luascript.Func("probe_noop", func(call *luascript.HostCall) ([]luascript.Value, error) {
 		call.ChargeExecution(chargeUnits)
-		return []luascript.Value{luascript.Bool(false)}, nil
-	}
+		return luaFalseResult, nil
+	})
 	probeState := newStagedMemoryScope(stateSchema, "<probe>", nil, bridge.memoryPolicy, bridge.maxStateKeys)
-	probeMemoryGet := func(scope *stagedMemoryScope) luascript.HostFunc {
-		return func(call *luascript.HostCall) ([]luascript.Value, error) {
+	probeMemoryGet := func(functionName string, scope *stagedMemoryScope) luascript.Value {
+		return luascript.Func(functionName, func(call *luascript.HostCall) ([]luascript.Value, error) {
 			call.ChargeExecution(chargeUnits)
-			key, err := call.ArgString(1)
+			key, err := call.ArgString(0)
 			if err != nil || scope == nil {
-				return []luascript.Value{luascript.Nil()}, nil
+				return luaNilResult, nil
 			}
 			value, present, readErr := scope.read(key)
 			if readErr != nil || !present {
-				return []luascript.Value{luascript.Nil()}, nil
+				return luaNilResult, nil
 			}
 			return []luascript.Value{builtinMemoryValueToLua(value)}, nil
-		}
+		})
 	}
 
-	probeMethods := map[string]luascript.HostFunc{
-		"charge_host_call": func(call *luascript.HostCall) ([]luascript.Value, error) {
-			call.ChargeExecution(chargeUnits)
-			return nil, nil
-		},
-		"shared_get":   probeMemoryGet(nil),
-		"shared_set":   noopBool,
-		"shared_clear": noopBool,
-		"state_get":    probeMemoryGet(probeState),
-		"state_set":    noopBool,
-		"state_clear":  noopBool,
-	}
-	if bridge.hasHostBlackboardFields() {
-		probeMethods["host_bb_read"] = func(call *luascript.HostCall) ([]luascript.Value, error) {
-			call.ChargeExecution(chargeUnits)
-			return []luascript.Value{probeBBSnapshot}, nil
+	probeSharedScope := luascript.FrozenTable(map[string]luascript.Value{
+		"get":   probeMemoryGet("blackboard.custom.get", nil),
+		"set":   noopBool,
+		"clear": noopBool,
+	})
+	probeStateScope := luascript.FrozenTable(map[string]luascript.Value{
+		"get":   probeMemoryGet("state.get", probeState),
+		"set":   noopBool,
+		"clear": noopBool,
+	})
+
+	probeBlackboardMap := make(map[string]luascript.Value, 4+len(compiled.blackboardFieldNames)+len(bridge.blackboardMethods))
+	probeSnapshotMap := make(map[string]luascript.Value, len(compiled.blackboardFieldNames))
+	if compiled.hasHostFields {
+		for _, name := range compiled.blackboardFieldNames {
+			if computed, isComputed := bridge.blackboardFields[name]; isComputed {
+				probeSnapshotMap[name] = computed.probe
+				probeBlackboardMap[name] = computed.probe
+				continue
+			}
+			if hostField, isHost := bridge.hostSchema.fields[name]; isHost {
+				probeSnapshotMap[name] = hostField.probe
+				probeBlackboardMap[name] = hostField.probe
+			}
 		}
-		if bridge.hostSchema.hasWritable {
-			probeMethods["host_bb_set"] = noopBool
+		probeSnapshot := luascript.FrozenTable(probeSnapshotMap)
+		probeBlackboardMap["read"] = luascript.Func("blackboard.read", func(call *luascript.HostCall) ([]luascript.Value, error) {
+			call.ChargeExecution(chargeUnits)
+			return []luascript.Value{probeSnapshot}, nil
+		})
+		if compiled.hasWritableHostFields {
+			probeBlackboardMap["set"] = noopBool
 		}
+	} else {
+		probeBlackboardMap["get"] = probeMemoryGet("blackboard.get", nil)
+		probeBlackboardMap["set"] = noopBool
+		probeBlackboardMap["clear"] = noopBool
 	}
-	for _, name := range sortedKeys(bridge.queries) {
-		probeReturn := bridge.queries[name].probe
-		probeMethods["q_"+name] = func(call *luascript.HostCall) ([]luascript.Value, error) {
+	probeBlackboardMap["custom"] = probeSharedScope
+	for _, name := range sortedKeys(bridge.blackboardMethods) {
+		probeReturn := bridge.blackboardMethods[name].probe
+		probeBlackboardMap[name] = luascript.Func("blackboard."+name, func(call *luascript.HostCall) ([]luascript.Value, error) {
 			call.ChargeExecution(chargeUnits)
 			return []luascript.Value{probeReturn}, nil
-		}
+		})
+	}
+
+	probeContextMap := make(map[string]luascript.Value, 3+len(bridge.contextFields)+len(bridge.queries)+len(bridge.actions))
+	probeContextMap["tick"] = luascript.Int(0)
+	for _, name := range bridge.orderedContextFieldNames() {
+		probeContextMap[name] = bridge.contextFields[name].probe
+	}
+	probeContextMap["blackboard"] = luascript.FrozenTable(probeBlackboardMap)
+	probeContextMap["state"] = probeStateScope
+	for _, name := range sortedKeys(bridge.queries) {
+		probeReturn := bridge.queries[name].probe
+		probeContextMap[name] = luascript.Func("ctx."+name, func(call *luascript.HostCall) ([]luascript.Value, error) {
+			call.ChargeExecution(chargeUnits)
+			return []luascript.Value{probeReturn}, nil
+		})
 	}
 	for _, name := range sortedKeys(bridge.actions) {
 		probeReturn := bridge.actions[name].probe
-		probeMethods["a_"+name] = func(call *luascript.HostCall) ([]luascript.Value, error) {
+		probeContextMap[name] = luascript.Func("ctx."+name, func(call *luascript.HostCall) ([]luascript.Value, error) {
 			call.ChargeExecution(chargeUnits)
 			return []luascript.Value{probeReturn}, nil
-		}
+		})
 	}
-	for _, name := range sortedKeys(bridge.blackboardMethods) {
-		probeReturn := bridge.blackboardMethods[name].probe
-		probeMethods["bm_"+name] = func(call *luascript.HostCall) ([]luascript.Value, error) {
-			call.ChargeExecution(chargeUnits)
-			return []luascript.Value{probeReturn}, nil
-		}
-	}
-
-	probeHost := luascript.Handle("BehaviorProbeHost", struct{}{}, probeMethods)
-	return luascript.FrozenTable(probeDataMap), probeBlackboardData, bridge.buildTrampolineConfig(), probeHost
+	return luascript.FrozenTable(probeContextMap)
 }
 
 func builtinMemoryValueToLua(value MemoryValue) luascript.Value {
@@ -1448,37 +1424,54 @@ func builtinMemoryValueToLua(value MemoryValue) luascript.Value {
 }
 
 func (node *luaLeafNode[B, E]) executeInVM(
-	instance *luascript.VM,
+	runtime *LuaRuntime,
+	boundBridge *boundLuaBridge[B, E],
 	tick *Tick[B, E],
 	maxHostCalls int,
-	trampolineConfig luascript.Value,
 	argsValue luascript.Value,
 ) (Status, luascript.Usage, LuaFaultReason, string) {
+	instance := runtime.vm
+	compiledBridge := node.leaf.compiledBridge
 	bridge := node.leaf.bridge
 	blackboard := tick.Blackboard
 
-	var stagedData B
+	invocation, ok := runtime.cachedInvocation.(*luaInvocation[B, E])
+	if !ok || invocation == nil {
+		invocation = &luaInvocation[B, E]{}
+		runtime.cachedInvocation = invocation
+	}
+
 	var customCommit func(destination *B)
 	if bridge.hostSchema.customStager {
 		if stager, ok := any(&blackboard.Data).(Stager[B]); ok {
-			stagedData, customCommit = stager.Stage()
+			invocation.stagedData, customCommit = stager.Stage()
 		} else if stager, ok := any(blackboard.Data).(Stager[B]); ok {
-			stagedData, customCommit = stager.Stage()
+			invocation.stagedData, customCommit = stager.Stage()
 		} else {
-			stagedData = blackboard.Data
+			invocation.stagedData = blackboard.Data
 		}
 	} else {
-		stagedData = blackboard.Data
+		invocation.stagedData = blackboard.Data
 	}
 
-	session := &LuaSession[B, E]{
-		vm:               instance,
-		stagedBlackboard: &stagedData,
-		env:              tick.Env,
-		tickNumber:       tick.Number,
-	}
+	invocation.bridge = bridge
+	invocation.compiled = compiledBridge
+	invocation.bound = boundBridge
+	invocation.session.vm = instance
+	invocation.session.stagedBlackboard = &invocation.stagedData
+	invocation.session.env = tick.Env
+	invocation.session.tickNumber = tick.Number
+	invocation.session.blackboardDirty = false
+	invocation.session.customData = nil
+	invocation.session.stagedIntents = invocation.session.stagedIntents[:0]
+	invocation.blackboardHandle = luascript.Value{}
+	invocation.hostCalls = 0
+	invocation.maxHostCalls = maxHostCalls
+	invocation.fatalFaultReason = ""
+	invocation.fatalFaultDetail = ""
+
 	if bridge.sessionHooks.OnBegin != nil {
-		bridge.sessionHooks.OnBegin(session)
+		bridge.sessionHooks.OnBegin(&invocation.session)
 	}
 
 	treeReplaced := blackboard.shared != nil &&
@@ -1493,42 +1486,24 @@ func (node *luaLeafNode[B, E]) executeInVM(
 			committedNodeState = blackboard.nodeState[node.nodePath]
 		}
 	}
-	stagedShared := newStagedMemoryScope(node.treeSharedSchema, node.source, committedShared, bridge.memoryPolicy, bridge.maxSharedKeys)
-	stagedState := newStagedMemoryScope(node.leaf.stateSchema, node.source, committedNodeState, bridge.memoryPolicy, bridge.maxStateKeys)
+	invocation.stagedShared.init(node.treeSharedSchema, node.source, committedShared, bridge.memoryPolicy, bridge.maxSharedKeys)
+	invocation.stagedState.init(node.leaf.stateSchema, node.source, committedNodeState, bridge.memoryPolicy, bridge.maxStateKeys)
 
-	invocation := &luaInvocation[B, E]{
-		bridge:            bridge,
-		session:           session,
-		contextFieldNames: node.leaf.contextFieldNames,
-		bbFieldNames:      node.leaf.bbFieldNames,
-		stagedShared:      stagedShared,
-		stagedState:       stagedState,
-		maxHostCalls:      maxHostCalls,
-	}
+	boundBridge.active = invocation
+	defer invocation.cleanup(boundBridge)
 
-	bbHandle := luascript.Nil()
-	if bridge.hasHostBlackboardFields() {
-		bbHandle = instance.NewHandle(bridge.blackboardHandleType, invocation)
-	}
-
-	rollback := func() {
-		if bridge.sessionHooks.OnRollback != nil {
-			bridge.sessionHooks.OnRollback(session)
-		}
-	}
+	invocation.callArgs[0] = instance.NewHandle(compiledBridge.contextHandleType, invocation)
+	invocation.callArgs[1] = argsValue
 
 	result, callErr := instance.Call(
 		node.leaf.chunk,
-		luascript.CallOptions{},
-		instance.NewHandle(bridge.contextHandleType, invocation),
-		bbHandle,
-		trampolineConfig,
-		instance.NewHandle(node.leaf.hostHandleType, invocation),
-		argsValue,
-		luascript.Bool(false),
+		luascript.CallOptions{ResultBuffer: invocation.resultBuffer[:0]},
+		invocation.callArgs[:]...,
 	)
 	if callErr != nil {
-		rollback()
+		if bridge.sessionHooks.OnRollback != nil {
+			bridge.sessionHooks.OnRollback(&invocation.session)
+		}
 		reason := classifyLuaError(callErr)
 		detail := callErr.Error()
 		if invocation.fatalFaultReason != "" && reason == LuaFaultRuntimeError {
@@ -1538,58 +1513,59 @@ func (node *luaLeafNode[B, E]) executeInVM(
 		return Failure, result.Usage, reason, detail
 	}
 	if invocation.fatalFaultReason != "" {
-		rollback()
+		if bridge.sessionHooks.OnRollback != nil {
+			bridge.sessionHooks.OnRollback(&invocation.session)
+		}
 		return Failure, result.Usage, invocation.fatalFaultReason, invocation.fatalFaultDetail
 	}
 
 	returned := result.First()
 	statusText, isString := returned.AsString()
 	if !isString {
-		rollback()
+		if bridge.sessionHooks.OnRollback != nil {
+			bridge.sessionHooks.OnRollback(&invocation.session)
+		}
 		gotKind := returned.Kind().String()
-		if len(result.Values) > 1 {
-			if reportedKind, ok := result.Values[1].AsString(); ok && reportedKind != "" {
-				if after, hasPrefix := strings.CutPrefix(reportedKind, "not_callable:"); hasPrefix {
-					return Failure, result.Usage, LuaFaultNotCallable, fmt.Sprintf("not callable (got %s)", after)
-				}
-				gotKind = reportedKind
-			}
+		if unsupportedType, isUnsupported := returned.UnsupportedType(); isUnsupported && unsupportedType != "" {
+			gotKind = unsupportedType
 		}
 		return Failure, result.Usage, LuaFaultInvalidStatus, fmt.Sprintf("expected status string, got %s", gotKind)
 	}
 
 	status, validStatus := ParseStatus(statusText)
 	if !validStatus {
-		rollback()
+		if bridge.sessionHooks.OnRollback != nil {
+			bridge.sessionHooks.OnRollback(&invocation.session)
+		}
 		return Failure, result.Usage, LuaFaultInvalidStatus, fmt.Sprintf("invalid status %q", statusText)
 	}
 
-	if session.blackboardDirty {
+	if invocation.session.blackboardDirty {
 		if customCommit != nil {
 			customCommit(&blackboard.Data)
 		} else {
-			blackboard.Data = stagedData
+			blackboard.Data = invocation.stagedData
 		}
 	}
 	if treeReplaced {
 		blackboard.shared = nil
 		blackboard.nodeState = nil
 	}
-	if (node.treeSharedSchema != nil && len(node.treeSharedSchema.orderedKeys) > 0) || stagedShared.dirty || treeReplaced {
-		blackboard.shared = stagedShared.commit()
+	if (node.treeSharedSchema != nil && len(node.treeSharedSchema.orderedKeys) > 0) || invocation.stagedShared.dirty || treeReplaced {
+		blackboard.shared = invocation.stagedShared.commit()
 	}
-	if (node.leaf.stateSchema != nil && len(node.leaf.stateSchema.orderedKeys) > 0) || stagedState.dirty || committedNodeState != nil {
+	if (node.leaf.stateSchema != nil && len(node.leaf.stateSchema.orderedKeys) > 0) || invocation.stagedState.dirty || committedNodeState != nil {
 		if blackboard.nodeState == nil {
 			blackboard.nodeState = make(map[string]*MemoryScope)
 		}
-		blackboard.nodeState[node.nodePath] = stagedState.commit()
+		blackboard.nodeState[node.nodePath] = invocation.stagedState.commit()
 	}
 
 	if status == Running || status == Success {
-		session.commitIntents()
+		invocation.session.commitIntents()
 	}
 	if bridge.sessionHooks.OnCommit != nil {
-		bridge.sessionHooks.OnCommit(session, status)
+		bridge.sessionHooks.OnCommit(&invocation.session, status)
 	}
 	return status, result.Usage, "", ""
 }

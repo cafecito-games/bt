@@ -118,17 +118,14 @@ func IsValidLuaLeafType(nodeType string) bool {
 }
 
 type compiledLuaLeaf[B, E any] struct {
-	descriptor        LuaLeafDescriptor
-	sourceName        string
-	chunk             *luascript.Chunk
-	bridge            *LuaBridge[B, E]
-	hostHandleType    *luascript.HandleType
-	trampolineConfig  luascript.Value
-	contextFieldNames []string
-	bbFieldNames      []string
-	params            map[string]paramField
-	paramKeys         []string
-	stateSchema       *compiledMemorySchema
+	descriptor     LuaLeafDescriptor
+	sourceName     string
+	chunk          *luascript.Chunk
+	bridge         *LuaBridge[B, E]
+	compiledBridge *compiledLuaBridge[B, E]
+	params         map[string]paramField
+	paramKeys      []string
+	stateSchema    *compiledMemorySchema
 }
 
 // ValidateLuaLeaf validates and compiles a single Lua leaf descriptor against
@@ -154,6 +151,7 @@ func (registry *Registry[B, E, P]) compileLuaLeaves(
 			MaxExecutionUnits: DefaultLuaMaxExecutionUnits,
 			MaxMemoryBytes:    DefaultLuaMaxMemoryBytes,
 		},
+		UncheckedBytecode: true,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("bt: initializing lua validation VM: %w", err)
@@ -161,22 +159,16 @@ func (registry *Registry[B, E, P]) compileLuaLeaves(
 
 	compiled := make(map[string]*compiledLuaLeaf[B, E], len(descriptors))
 	types := make([]string, 0, len(descriptors))
-	hostHandleType, err := bridge.buildHostHandleType()
+	compiledBridge, err := bridge.compile()
 	if err != nil {
 		return nil, nil, err
 	}
-	sharedConfig := bridge.buildTrampolineConfig()
-	sharedContextFieldNames := bridge.allContextDataFieldNames()
-	sharedBBFieldNames := bridge.allBlackboardDataFieldNames()
 	for index := range descriptors {
 		leaf, compileErr := registry.compileLuaLeaf(
 			descriptors[index],
 			bridge,
+			compiledBridge,
 			probeVM,
-			hostHandleType,
-			sharedConfig,
-			sharedContextFieldNames,
-			sharedBBFieldNames,
 		)
 		if compileErr != nil {
 			return nil, nil, compileErr
@@ -198,11 +190,8 @@ func (registry *Registry[B, E, P]) compileLuaLeaves(
 func (registry *Registry[B, E, P]) compileLuaLeaf(
 	descriptor LuaLeafDescriptor,
 	bridge *LuaBridge[B, E],
+	compiledBridge *compiledLuaBridge[B, E],
 	probeVM *luascript.VM,
-	hostHandleType *luascript.HandleType,
-	trampolineConfig luascript.Value,
-	contextFieldNames []string,
-	bbFieldNames []string,
 ) (*compiledLuaLeaf[B, E], error) {
 	sourceName := descriptor.SourceName
 	if sourceName == "" {
@@ -325,21 +314,14 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 	}
 
 	sourceCopy := bytes.Clone(descriptor.Source)
-	if _, err := luascript.Compile(sourceName, sourceCopy, luascript.CompileOptions{
+	chunk, err := luascript.Compile(sourceName, sourceCopy, luascript.CompileOptions{
 		MaxSourceBytes: DefaultLuaMaxSourceBytes,
-	}); err != nil {
-		return nil, &LuaLeafCompileError{Type: descriptor.Type, Source: sourceName, Err: err}
-	}
-
-	wrappedSource := wrapLuaLeafSource(sourceCopy)
-	chunk, err := luascript.Compile(sourceName, wrappedSource, luascript.CompileOptions{
-		MaxSourceBytes: len(wrappedSource),
 	})
 	if err != nil {
 		return nil, &LuaLeafCompileError{Type: descriptor.Type, Source: sourceName, Err: err}
 	}
 
-	if err := registry.verifyLuaChunkCallable(probeVM, bridge, chunk, params, paramKeys, stateSchema); err != nil {
+	if err := registry.verifyLuaChunkCallable(probeVM, compiledBridge, chunk, params, paramKeys, stateSchema); err != nil {
 		return nil, &LuaLeafCompileError{Type: descriptor.Type, Source: sourceName, Err: err}
 	}
 
@@ -352,17 +334,14 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 		SourceName: sourceName,
 	}
 	return &compiledLuaLeaf[B, E]{
-		descriptor:        clonedDescriptor,
-		sourceName:        sourceName,
-		chunk:             chunk,
-		bridge:            bridge,
-		hostHandleType:    hostHandleType,
-		trampolineConfig:  trampolineConfig,
-		contextFieldNames: contextFieldNames,
-		bbFieldNames:      bbFieldNames,
-		params:            params,
-		paramKeys:         paramKeys,
-		stateSchema:       stateSchema,
+		descriptor:     clonedDescriptor,
+		sourceName:     sourceName,
+		chunk:          chunk,
+		bridge:         bridge,
+		compiledBridge: compiledBridge,
+		params:         params,
+		paramKeys:      paramKeys,
+		stateSchema:    stateSchema,
 	}, nil
 }
 
@@ -436,7 +415,7 @@ func (registry *Registry[B, E, P]) resolveLuaParamDescriptor(
 
 func (registry *Registry[B, E, P]) verifyLuaChunkCallable(
 	probeVM *luascript.VM,
-	bridge *LuaBridge[B, E],
+	compiledBridge *compiledLuaBridge[B, E],
 	chunk *luascript.Chunk,
 	params map[string]paramField,
 	paramKeys []string,
@@ -450,25 +429,18 @@ func (registry *Registry[B, E, P]) verifyLuaChunkCallable(
 	if err := probeVM.Reset(baseLimits); err != nil {
 		return err
 	}
-	evalResult, evalErr := probeVM.Call(
-		chunk,
-		luascript.CallOptions{},
-		luascript.Nil(),
-		luascript.Nil(),
-		luascript.Nil(),
-		luascript.Nil(),
-		luascript.Nil(),
-		luascript.Bool(true),
-	)
+	evalResult, evalErr := probeVM.Eval(chunk, luascript.CallOptions{})
 	if evalErr != nil {
 		return evalErr
 	}
-	if evalResult.First().IsNil() {
-		gotKind := "nil"
-		if len(evalResult.Values) > 1 {
-			if detail, ok := evalResult.Values[1].AsString(); ok {
-				gotKind = strings.TrimPrefix(detail, "not_callable:")
-			}
+	returned := evalResult.First()
+	unsupportedType, isUnsupported := returned.UnsupportedType()
+	isFunction := returned.Kind() == luascript.KindFunc ||
+		(isUnsupported && unsupportedType == "function")
+	if !isFunction {
+		gotKind := returned.Kind().String()
+		if isUnsupported && unsupportedType != "" {
+			gotKind = unsupportedType
 		}
 		return fmt.Errorf("%w (got %s)", luascript.ErrNotCallable, gotKind)
 	}
@@ -482,28 +454,19 @@ func (registry *Registry[B, E, P]) verifyLuaChunkCallable(
 		return err
 	}
 
-	probeData, probeBlackboardData, probeConfig, probeRawCallbacks := bridge.buildProbeContext(stateSchema)
+	probeContext := compiledBridge.buildProbeContext(stateSchema)
 	probeArgsMap, argsErr := registry.buildProbeLuaArgs(params, paramKeys)
 	if argsErr != nil {
 		return argsErr
 	}
-	probeResult, callErr := probeVM.Call(
+	_, callErr := probeVM.Call(
 		chunk,
 		luascript.CallOptions{},
-		probeData,
-		probeBlackboardData,
-		probeConfig,
-		probeRawCallbacks,
+		probeContext,
 		luascript.FrozenTable(probeArgsMap),
-		luascript.Bool(false),
 	)
 	if errors.Is(callErr, luascript.ErrNotCallable) {
 		return luascript.ErrNotCallable
-	}
-	if callErr == nil && probeResult.First().IsNil() && len(probeResult.Values) > 1 {
-		if detail, ok := probeResult.Values[1].AsString(); ok && strings.HasPrefix(detail, "not_callable:") {
-			return fmt.Errorf("%w (got %s)", luascript.ErrNotCallable, strings.TrimPrefix(detail, "not_callable:"))
-		}
 	}
 	return nil
 }

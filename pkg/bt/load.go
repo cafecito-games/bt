@@ -894,9 +894,15 @@ func (compiled *compiledNode[B, E, P]) buildLuaLeafNode(
 	for _, bind := range compiled.binds {
 		values[bind.index] = reflectToLuaParamValue(bind.resolver.resolve(params))
 	}
-	argsMap := make(map[string]luascript.Value, paramCount)
-	for index, key := range compiled.luaLeaf.paramKeys {
-		argsMap[key] = values[index].toLuaValue()
+	var argsValue luascript.Value
+	if paramCount == 0 {
+		argsValue = emptyLuaArgsValue
+	} else {
+		argsMap := make(map[string]luascript.Value, paramCount)
+		for index, key := range compiled.luaLeaf.paramKeys {
+			argsMap[key] = values[index].toLuaValue()
+		}
+		argsValue = luascript.FrozenTable(argsMap)
 	}
 	return &luaLeafNode[B, E]{
 		leaf:             compiled.luaLeaf,
@@ -906,7 +912,7 @@ func (compiled *compiledNode[B, E, P]) buildLuaLeafNode(
 		label:            compiled.label,
 		paramKeys:        compiled.luaLeaf.paramKeys,
 		paramValues:      values,
-		argsValue:        luascript.FrozenTable(argsMap),
+		argsValue:        argsValue,
 	}
 }
 

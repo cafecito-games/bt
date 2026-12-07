@@ -58,9 +58,13 @@ const (
 
 	maxPinnedValuesPerRuntime      = 256
 	maxPinnedHandleTypesPerRuntime = 64
+	maxBoundBridgesPerRuntime      = 64
 )
 
-var errLuaHostCallLimitExceeded = errors.New("bt: lua leaf exceeded host call limit")
+var (
+	errLuaHostCallLimitExceeded = errors.New("bt: lua leaf exceeded host call limit")
+	emptyLuaArgsValue           = luascript.FrozenTable(nil)
+)
 
 // LuaLimits configures per-call and aggregate per-tick resource bounds for Lua
 // behavior tree leaf execution.
@@ -187,6 +191,10 @@ type LuaRuntime struct {
 	vm                     *luascript.VM
 	pinnedValues           map[luascript.Value]luascript.PinnedValue
 	pinnedHandleTypes      map[*luascript.HandleType]struct{}
+	boundBridges           map[any]any
+	lastBoundKey           any
+	lastBoundValue         any
+	cachedInvocation       any
 	currentTick            int64
 	tickInitialized        bool
 	tickExecutionUnitsUsed uint64
@@ -210,6 +218,7 @@ func NewLuaRuntime(limits LuaLimits) (*LuaRuntime, error) {
 			MaxExecutionUnits: limits.MaxExecutionUnitsPerCall,
 			MaxMemoryBytes:    limits.MaxMemoryBytesPerCall,
 		},
+		UncheckedBytecode: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("bt: creating lua runtime VM: %w", err)
@@ -288,19 +297,13 @@ func (runtime *LuaRuntime) recordFault(fault LuaFault) {
 	runtime.faults = append(runtime.faults, fault)
 }
 
-var fallbackLuaVMPool = sync.Pool{
+var fallbackLuaRuntimePool = sync.Pool{
 	New: func() any {
-		instance, err := luascript.NewVM(luascript.VMOptions{
-			Limits: luascript.Limits{
-				MaxSourceBytes:    DefaultLuaMaxSourceBytes,
-				MaxExecutionUnits: DefaultLuaMaxExecutionUnits,
-				MaxMemoryBytes:    DefaultLuaMaxMemoryBytes,
-			},
-		})
+		runtime, err := NewLuaRuntime(DefaultLuaLimits())
 		if err != nil {
-			panic("bt: creating fallback lua VM: " + err.Error())
+			panic("bt: creating fallback lua runtime: " + err.Error())
 		}
-		return instance
+		return runtime
 	},
 }
 
@@ -466,14 +469,17 @@ func (runtime *LuaRuntime) pinHandleType(handleType *luascript.HandleType) {
 }
 
 func (node *luaLeafNode[B, E]) tickWithFallbackVM(tick *Tick[B, E]) Status {
-	instance, ok := fallbackLuaVMPool.Get().(*luascript.VM)
+	runtime, ok := fallbackLuaRuntimePool.Get().(*LuaRuntime)
 	if !ok {
 		return Failure
 	}
-	defer fallbackLuaVMPool.Put(instance)
+	defer fallbackLuaRuntimePool.Put(runtime)
 
 	limits := DefaultLuaLimits()
-	if err := instance.Reset(luascript.Limits{
+	compiledBridge := node.leaf.compiledBridge
+	boundBridge := compiledBridge.bindToRuntime(runtime)
+	argsValue := runtime.pinValue(node.argsValue)
+	if err := runtime.vm.Reset(luascript.Limits{
 		MaxSourceBytes:    limits.MaxSourceBytes,
 		MaxExecutionUnits: limits.MaxExecutionUnitsPerCall,
 		MaxMemoryBytes:    limits.MaxMemoryBytesPerCall,
@@ -481,11 +487,11 @@ func (node *luaLeafNode[B, E]) tickWithFallbackVM(tick *Tick[B, E]) Status {
 		return Failure
 	}
 	status, _, _, _ := node.executeInVM(
-		instance,
+		runtime,
+		boundBridge,
 		tick,
 		limits.MaxHostCallsPerCall,
-		node.leaf.trampolineConfig,
-		node.argsValue,
+		argsValue,
 	)
 	return status
 }
@@ -527,13 +533,8 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 
 	// Pin immutable bridge tables and handle metatables on this VM before Reset
 	// applies per-call limits so subsequent ticks reuse the pinned structures.
-	bridge := node.leaf.bridge
-	runtime.pinHandleType(bridge.contextHandleType)
-	if bridge.hasHostBlackboardFields() {
-		runtime.pinHandleType(bridge.blackboardHandleType)
-	}
-	runtime.pinHandleType(node.leaf.hostHandleType)
-	trampolineConfig := runtime.pinValue(node.leaf.trampolineConfig)
+	compiledBridge := node.leaf.compiledBridge
+	boundBridge := compiledBridge.bindToRuntime(runtime)
 	argsValue := runtime.pinValue(node.argsValue)
 
 	if err := runtime.vm.Reset(luascript.Limits{
@@ -556,10 +557,10 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 	}
 
 	status, usage, faultReason, faultDetail := node.executeInVM(
-		runtime.vm,
+		runtime,
+		boundBridge,
 		tick,
 		runtime.limits.MaxHostCallsPerCall,
-		trampolineConfig,
 		argsValue,
 	)
 

@@ -608,6 +608,18 @@ func newStagedMemoryScope(
 	policy MemoryPolicy,
 	maxKeys int,
 ) *stagedMemoryScope {
+	var scope stagedMemoryScope
+	scope.init(schema, treeIdentity, committed, policy, maxKeys)
+	return &scope
+}
+
+func (staged *stagedMemoryScope) init(
+	schema *compiledMemorySchema,
+	treeIdentity string,
+	committed *MemoryScope,
+	policy MemoryPolicy,
+	maxKeys int,
+) {
 	if maxKeys <= 0 {
 		maxKeys = MaxSharedBlackboardKeysPerTree
 	}
@@ -628,13 +640,32 @@ func newStagedMemoryScope(
 		needsInit = true
 		committed = nil
 	}
-	return &stagedMemoryScope{
-		schema:       schema,
-		treeIdentity: treeIdentity,
-		policy:       policy,
-		maxKeys:      maxKeys,
-		committed:    committed,
-		initialized:  !needsInit,
+	staged.schema = schema
+	staged.treeIdentity = treeIdentity
+	staged.policy = policy
+	staged.maxKeys = maxKeys
+	staged.committed = committed
+	staged.initialized = !needsInit
+	staged.dirty = false
+	if len(staged.writes) > 0 {
+		clear(staged.writes)
+	}
+	if len(staged.clears) > 0 {
+		clear(staged.clears)
+	}
+}
+
+func (staged *stagedMemoryScope) resetRefs() {
+	staged.schema = nil
+	staged.treeIdentity = ""
+	staged.committed = nil
+	staged.initialized = false
+	staged.dirty = false
+	if len(staged.writes) > 0 {
+		clear(staged.writes)
+	}
+	if len(staged.clears) > 0 {
+		clear(staged.clears)
 	}
 }
 
