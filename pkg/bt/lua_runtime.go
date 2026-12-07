@@ -154,6 +154,7 @@ func LuaFaultReasons() []LuaFaultReason {
 // LuaFault records one bounded diagnostic for a faulted Lua leaf call.
 type LuaFault struct {
 	Tick           int64          `json:"tick"`
+	Owner          uint64         `json:"owner,omitempty"`
 	TreeSource     string         `json:"tree_source"`
 	NodePath       string         `json:"node_path"`
 	NodeLabel      string         `json:"node_label,omitempty"`
@@ -564,6 +565,7 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		runtime.metrics.FailureCalls++
 		runtime.recordFault(LuaFault{
 			Tick:       tick.Number,
+			Owner:      tick.Owner,
 			TreeSource: node.source,
 			NodePath:   node.nodePath,
 			NodeLabel:  node.label,
@@ -613,6 +615,7 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		runtime.metrics.FailureCalls++
 		runtime.recordFault(LuaFault{
 			Tick:       tick.Number,
+			Owner:      tick.Owner,
 			TreeSource: node.source,
 			NodePath:   node.nodePath,
 			NodeLabel:  node.label,
@@ -648,6 +651,7 @@ func (node *luaLeafNode[B, E]) tickWithRuntime(tick *Tick[B, E], runtime *LuaRun
 		runtime.metrics.FailureCalls++
 		runtime.recordFault(LuaFault{
 			Tick:           tick.Number,
+			Owner:          tick.Owner,
 			TreeSource:     node.source,
 			NodePath:       node.nodePath,
 			NodeLabel:      node.label,
