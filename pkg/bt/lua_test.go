@@ -957,6 +957,415 @@ end
 	waitGroup.Wait()
 }
 
+func TestLuaLazyMemoryScopeSemantics(t *testing.T) {
+	t.Parallel()
+
+	t.Run("zero-schema strict leaf faults on undeclared read and rejects write", func(t *testing.T) {
+		t.Parallel()
+		registry := newECSRegistry(t)
+		readLeaf := bt.LuaLeafDescriptor{
+			Type:       "lua:read-undeclared",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`
+return function(ctx)
+	local _ = ctx.state.get("missing")
+	return "success"
+end
+`),
+		}
+		writeLeaf := bt.LuaLeafDescriptor{
+			Type:       "lua:write-undeclared",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`
+return function(ctx)
+	assert(ctx.state.set("missing", 1) == false)
+	assert(ctx.state.clear("missing") == false)
+	assert(ctx.blackboard.custom.set("missing", 1) == false)
+	assert(ctx.blackboard.custom.clear("missing") == false)
+	return "success"
+end
+`),
+		}
+		set, err := registry.CompileTreeSet(
+			map[string][]byte{
+				"read.json":  []byte(`{"schema_version":1,"name":"read","root":{"type":"lua:read-undeclared"}}`),
+				"write.json": []byte(`{"schema_version":1,"name":"write","root":{"type":"lua:write-undeclared"}}`),
+			},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{readLeaf, writeLeaf}},
+		)
+		require.NoError(t, err)
+
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+
+		blackboard := &bt.Blackboard[ecsBlackboard]{}
+		status := set.MustBuild("read", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: 1, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		})
+		assert.Equal(t, bt.Failure, status)
+		require.Len(t, runtime.Faults(), 1)
+		assert.Equal(t, bt.LuaFaultRuntimeError, runtime.Faults()[0].Reason)
+		assert.Nil(t, blackboard.Shared())
+		assert.Nil(t, blackboard.NodeState("root"))
+
+		runtime.ResetFaults()
+		status = set.MustBuild("write", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: 2, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		})
+		assert.Equal(t, bt.Success, status)
+		assert.Empty(t, runtime.Faults())
+		assert.Nil(t, blackboard.Shared())
+		assert.Nil(t, blackboard.NodeState("root"))
+	})
+
+	t.Run("zero-schema bounded dynamic multi-tick transitions and rollback", func(t *testing.T) {
+		t.Parallel()
+		bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]().WithMemoryPolicy(bt.MemoryPolicyBoundedDynamic)
+		registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+
+		leaf := bt.LuaLeafDescriptor{
+			Type:       "lua:dynamic-phases",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`
+return function(ctx)
+	if ctx.tick == 1 then
+		-- Pure tick: never touches ctx.state or ctx.blackboard.custom.
+		return "success"
+	elseif ctx.tick == 2 then
+		assert(ctx.state.set("counter", 7))
+		assert(ctx.blackboard.custom.set("flag", true))
+		return "success"
+	elseif ctx.tick == 3 then
+		-- Pure tick after writes: must preserve committed memory without mutating.
+		return "success"
+	elseif ctx.tick == 4 then
+		-- Mutate then fault: must roll back both scopes completely.
+		assert(ctx.state.set("counter", 99))
+		assert(ctx.blackboard.custom.set("flag", false))
+		error("boom")
+	elseif ctx.tick == 5 then
+		-- Pure tick after fault: must not commit leaked staged writes.
+		return "success"
+	elseif ctx.tick == 6 then
+		assert(ctx.state.get("counter") == 7)
+		assert(ctx.blackboard.custom.get("flag") == true)
+		return "success"
+	end
+	return "failure"
+end
+`),
+		}
+		set, err := registry.CompileTreeSet(
+			map[string][]byte{"dynamic.json": []byte(`{"schema_version":1,"name":"dynamic","root":{"type":"lua:dynamic-phases"}}`)},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leaf}},
+		)
+		require.NoError(t, err)
+
+		root := set.MustBuild("dynamic", bt.Empty{})
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+		blackboard := &bt.Blackboard[ecsBlackboard]{}
+
+		// Tick 1: pure tick leaves scopes nil.
+		assert.Equal(t, bt.Success, root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{Number: 1, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime}))
+		assert.Nil(t, blackboard.Shared())
+		assert.Nil(t, blackboard.NodeState("root"))
+
+		// Tick 2: writes commit.
+		assert.Equal(t, bt.Success, root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{Number: 2, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime}))
+		counter, ok := blackboard.NodeState("root").Get("counter")
+		require.True(t, ok)
+		assert.Equal(t, int64(7), counter.Int64Value)
+		flag, ok := blackboard.Shared().Get("flag")
+		require.True(t, ok)
+		assert.True(t, flag.BoolValue)
+
+		// Tick 3: pure tick preserves committed values.
+		assert.Equal(t, bt.Success, root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{Number: 3, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime}))
+		counter, ok = blackboard.NodeState("root").Get("counter")
+		require.True(t, ok)
+		assert.Equal(t, int64(7), counter.Int64Value)
+
+		// Tick 4: fault rolls back writes.
+		assert.Equal(t, bt.Failure, root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{Number: 4, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime}))
+		require.Len(t, runtime.Faults(), 1)
+		counter, ok = blackboard.NodeState("root").Get("counter")
+		require.True(t, ok)
+		assert.Equal(t, int64(7), counter.Int64Value)
+		flag, ok = blackboard.Shared().Get("flag")
+		require.True(t, ok)
+		assert.True(t, flag.BoolValue)
+
+		// Tick 5: pure tick after fault sees no leaked dirty state.
+		assert.Equal(t, bt.Success, root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{Number: 5, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime}))
+		counter, ok = blackboard.NodeState("root").Get("counter")
+		require.True(t, ok)
+		assert.Equal(t, int64(7), counter.Int64Value)
+		flag, ok = blackboard.Shared().Get("flag")
+		require.True(t, ok)
+		assert.True(t, flag.BoolValue)
+
+		// Tick 6: Lua reads back the committed values from tick 2.
+		assert.Equal(t, bt.Success, root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{Number: 6, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime}))
+	})
+
+	t.Run("declared schema defaults commit even when leaf never touches memory", func(t *testing.T) {
+		t.Parallel()
+		registry := newECSRegistry(t)
+		noopLeaf := bt.LuaLeafDescriptor{
+			Type:       "lua:noop-with-schema",
+			APIVersion: bt.LuaLeafAPIVersion,
+			StateKeys: []bt.MemoryKeyDeclaration{
+				{Name: "retries", Type: bt.MemoryValueTypeInt32, Default: bt.Int32MemoryValue(3)},
+			},
+			Source: []byte(`return function(ctx) return "success" end`),
+		}
+		treeJSON := []byte(`{
+			"schema_version": 1,
+			"name": "defaults-tree",
+			"shared_blackboard_keys": [
+				{"name": "mode", "type": "string", "default": "patrol"},
+				{"name": "seeded", "type": "string", "default": "fallback"}
+			],
+			"root": {"type": "lua:noop-with-schema"}
+		}`)
+		set, err := registry.CompileTreeSet(
+			map[string][]byte{"defaults.json": treeJSON},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{noopLeaf}},
+		)
+		require.NoError(t, err)
+
+		root := set.MustBuild("defaults-tree", bt.Empty{})
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+
+		// Host-seed one shared key before first tick; leaf never accesses memory.
+		blackboard := &bt.Blackboard[ecsBlackboard]{}
+		blackboard.SetSharedValue("seeded", *bt.StringMemoryValue("from-host"))
+
+		for tickNumber := int64(1); tickNumber <= 3; tickNumber++ {
+			status := root.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+				Number: tickNumber, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+			})
+			assert.Equal(t, bt.Success, status)
+			assert.Empty(t, runtime.Faults())
+		}
+
+		mode, ok := blackboard.Shared().Get("mode")
+		require.True(t, ok)
+		assert.Equal(t, "patrol", mode.StringValue)
+		seeded, ok := blackboard.Shared().Get("seeded")
+		require.True(t, ok)
+		assert.Equal(t, "from-host", seeded.StringValue)
+
+		retries, ok := blackboard.NodeState("root").Get("retries")
+		require.True(t, ok)
+		assert.Equal(t, int64(3), retries.Int64Value)
+	})
+
+	t.Run("tree replacement resets shared and node state even when new leaf is pure", func(t *testing.T) {
+		t.Parallel()
+		bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]().WithMemoryPolicy(bt.MemoryPolicyBoundedDynamic)
+		registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+
+		writerLeaf := bt.LuaLeafDescriptor{
+			Type:       "lua:write-both",
+			APIVersion: bt.LuaLeafAPIVersion,
+			StateKeys: []bt.MemoryKeyDeclaration{
+				{Name: "step", Type: bt.MemoryValueTypeInt32, Default: bt.Int32MemoryValue(1)},
+			},
+			Source: []byte(`
+return function(ctx)
+	assert(ctx.state.set("step", 42))
+	assert(ctx.blackboard.custom.set("origin", "tree-a"))
+	return "success"
+end
+`),
+		}
+		pureLeaf := bt.LuaLeafDescriptor{
+			Type:       "lua:pure-noop",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte(`return function(ctx) return "success" end`),
+		}
+		faultLeaf := bt.LuaLeafDescriptor{
+			Type:       "lua:fault-leaf",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte(`return function(ctx) error("replace-fault") end`),
+		}
+		set, err := registry.CompileTreeSet(
+			map[string][]byte{
+				"tree-a.json": []byte(`{
+					"schema_version": 1,
+					"name": "tree-a",
+					"shared_blackboard_keys": [{"name": "origin", "type": "string", "default": "init-a"}],
+					"root": {"type": "lua:write-both"}
+				}`),
+				"tree-b.json": []byte(`{
+					"schema_version": 1,
+					"name": "tree-b",
+					"shared_blackboard_keys": [{"name": "phase", "type": "string", "default": "init-b"}],
+					"root": {"type": "lua:pure-noop"}
+				}`),
+				"tree-c.json": []byte(`{
+					"schema_version": 1,
+					"name": "tree-c",
+					"root": {"type": "lua:fault-leaf"}
+				}`),
+			},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{writerLeaf, pureLeaf, faultLeaf}},
+		)
+		require.NoError(t, err)
+
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+		blackboard := &bt.Blackboard[ecsBlackboard]{}
+
+		// Tick tree-a to populate shared memory and node state.
+		assert.Equal(t, bt.Success, set.MustBuild("tree-a", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: 1, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		origin, ok := blackboard.Shared().Get("origin")
+		require.True(t, ok)
+		assert.Equal(t, "tree-a", origin.StringValue)
+		step, ok := blackboard.NodeState("root").Get("step")
+		require.True(t, ok)
+		assert.Equal(t, int64(42), step.Int64Value)
+
+		// Tick faulting tree-c: replacement must roll back so tree-a state remains intact.
+		assert.Equal(t, bt.Failure, set.MustBuild("tree-c", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: 2, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		origin, ok = blackboard.Shared().Get("origin")
+		require.True(t, ok)
+		assert.Equal(t, "tree-a", origin.StringValue)
+		step, ok = blackboard.NodeState("root").Get("step")
+		require.True(t, ok)
+		assert.Equal(t, int64(42), step.Int64Value)
+
+		// Tick pure tree-b: old shared memory and node state must be cleared and tree-b defaults installed.
+		runtime.ResetFaults()
+		assert.Equal(t, bt.Success, set.MustBuild("tree-b", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: 3, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		assert.Empty(t, runtime.Faults())
+		_, hasOldOrigin := blackboard.Shared().Get("origin")
+		assert.False(t, hasOldOrigin)
+		phase, ok := blackboard.Shared().Get("phase")
+		require.True(t, ok)
+		assert.Equal(t, "init-b", phase.StringValue)
+		assert.Nil(t, blackboard.NodeState("root"))
+	})
+
+	t.Run("node state reset when tree changes without shared memory", func(t *testing.T) {
+		t.Parallel()
+		registry := newECSRegistry(t)
+		leafA := bt.LuaLeafDescriptor{
+			Type:       "lua:state-a",
+			APIVersion: bt.LuaLeafAPIVersion,
+			StateKeys:  []bt.MemoryKeyDeclaration{{Name: "a_key", Type: bt.MemoryValueTypeInt32, Default: bt.Int32MemoryValue(10)}},
+			Source: []byte(`
+return function(ctx)
+	assert(ctx.state.set("a_key", 25))
+	return "success"
+end
+`),
+		}
+		leafB := bt.LuaLeafDescriptor{
+			Type:       "lua:state-b",
+			APIVersion: bt.LuaLeafAPIVersion,
+			Source:     []byte(`return function(ctx) return "success" end`),
+		}
+		set, err := registry.CompileTreeSet(
+			map[string][]byte{
+				"a.json": []byte(`{"schema_version":1,"name":"a","root":{"type":"lua:state-a"}}`),
+				"b.json": []byte(`{"schema_version":1,"name":"b","root":{"type":"lua:state-b"}}`),
+			},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{leafA, leafB}},
+		)
+		require.NoError(t, err)
+
+		runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, err)
+		blackboard := &bt.Blackboard[ecsBlackboard]{}
+
+		assert.Equal(t, bt.Success, set.MustBuild("a", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: 1, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		assert.Nil(t, blackboard.Shared())
+		val, ok := blackboard.NodeState("root").Get("a_key")
+		require.True(t, ok)
+		assert.Equal(t, int64(25), val.Int64Value)
+
+		// Tick tree b (different treeIdentity and stateSchema, pure leaf): stale nodeState["root"] must be replaced.
+		assert.Equal(t, bt.Success, set.MustBuild("b", bt.Empty{}).Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: 2, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		_, stillHasOldKey := blackboard.NodeState("root").Get("a_key")
+		assert.False(t, stillHasOldKey)
+	})
+}
+
+func TestLuaArgsPinningEmptyAndNonEmptyCaching(t *testing.T) {
+	t.Parallel()
+
+	registry := newECSRegistry(t)
+	zeroParamLeaf := bt.LuaLeafDescriptor{
+		Type:       "lua:zero-args",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source: []byte(`
+return function(ctx, args)
+	assert(type(args) == "table")
+	assert(next(args) == nil)
+	return "success"
+end
+`),
+	}
+	paramLeaf := bt.LuaLeafDescriptor{
+		Type:       "lua:with-args",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Params:     []bt.LuaLeafParamDescriptor{{Name: "threshold", Kind: bt.LuaLeafParamKindInt32}},
+		Source: []byte(`
+return function(ctx, args)
+	ctx.blackboard.set("waypoint", args.threshold)
+	return "success"
+end
+`),
+	}
+	set, err := registry.CompileTreeSet(
+		map[string][]byte{
+			"zero.json":    []byte(`{"schema_version":1,"name":"zero","root":{"type":"lua:zero-args"}}`),
+			"param-a.json": []byte(`{"schema_version":1,"name":"param-a","root":{"type":"lua:with-args","params":{"threshold":11}}}`),
+			"param-b.json": []byte(`{"schema_version":1,"name":"param-b","root":{"type":"lua:with-args","params":{"threshold":22}}}`),
+		},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{zeroParamLeaf, paramLeaf}},
+	)
+	require.NoError(t, err)
+
+	runtime, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+	require.NoError(t, err)
+	blackboard := &bt.Blackboard[ecsBlackboard]{}
+
+	zeroTree := set.MustBuild("zero", bt.Empty{})
+	paramTreeA := set.MustBuild("param-a", bt.Empty{})
+	paramTreeB := set.MustBuild("param-b", bt.Empty{})
+
+	// Interleave zero-param and multiple parameterized leaves on one LuaRuntime.
+	for tickNumber := int64(1); tickNumber <= 4; tickNumber++ {
+		assert.Equal(t, bt.Success, zeroTree.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: tickNumber, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		assert.Equal(t, bt.Success, paramTreeA.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: tickNumber, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		assert.Equal(t, int32(11), blackboard.Data.Waypoint)
+		assert.Equal(t, bt.Success, paramTreeB.Tick(&bt.Tick[ecsBlackboard, *ecsEnv]{
+			Number: tickNumber, Blackboard: blackboard, Env: &ecsEnv{}, Lua: runtime,
+		}))
+		assert.Equal(t, int32(22), blackboard.Data.Waypoint)
+	}
+	assert.Empty(t, runtime.Faults())
+}
+
 func BenchmarkLuaLeafTick(b *testing.B) {
 	bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
 	bridge.Field(
