@@ -57,6 +57,10 @@ func (blackboard *Blackboard[B]) ResetScriptMemory() {
 
 // Shared returns the committed shared script memory scope, or nil if no shared
 // script memory has been initialized yet.
+//
+// Shared is a pure reader; calling Set on a nil *MemoryScope is a no-op. Host
+// Go code writing to shared memory should use SetSharedValue (or Set with a
+// typed Key).
 func (blackboard *Blackboard[B]) Shared() *MemoryScope {
 	if blackboard == nil {
 		return nil
@@ -66,6 +70,9 @@ func (blackboard *Blackboard[B]) Shared() *MemoryScope {
 
 // NodeState returns the committed per-node script memory scope for nodePath, or
 // nil if that node has not initialized any state yet.
+//
+// NodeState is a pure reader; calling Set on a nil *MemoryScope is a no-op.
+// Host Go code writing to per-node state should use SetNodeStateValue.
 func (blackboard *Blackboard[B]) NodeState(nodePath string) *MemoryScope {
 	if blackboard == nil || len(blackboard.nodeState) == 0 {
 		return nil
@@ -126,6 +133,50 @@ func (blackboard *Blackboard[B]) ClearSharedValue(key string) {
 		return
 	}
 	blackboard.shared.Clear(key)
+}
+
+// GetNodeStateValue reads one committed per-node state value for nodePath by
+// key.
+func (blackboard *Blackboard[B]) GetNodeStateValue(nodePath, key string) (MemoryValue, bool) {
+	if blackboard == nil || len(blackboard.nodeState) == 0 {
+		return MemoryValue{}, false
+	}
+	return blackboard.nodeState[nodePath].Get(key)
+}
+
+// SetNodeStateValue writes one committed per-node state value for nodePath by
+// key from Go code, initializing the per-node scope lazily if needed.
+func (blackboard *Blackboard[B]) SetNodeStateValue(nodePath, key string, value MemoryValue) {
+	if blackboard == nil {
+		return
+	}
+	if blackboard.nodeState == nil {
+		blackboard.nodeState = make(map[string]*MemoryScope)
+	}
+	scope := blackboard.nodeState[nodePath]
+	if scope == nil {
+		scope = &MemoryScope{}
+		blackboard.nodeState[nodePath] = scope
+	}
+	scope.Set(key, value)
+}
+
+// ClearNodeStateValue removes key from committed per-node state for nodePath.
+func (blackboard *Blackboard[B]) ClearNodeStateValue(nodePath, key string) {
+	if blackboard == nil || len(blackboard.nodeState) == 0 {
+		return
+	}
+	scope := blackboard.nodeState[nodePath]
+	if scope == nil {
+		return
+	}
+	scope.Clear(key)
+	if scope.Len() == 0 && scope.schema == nil && scope.treeIdentity == "" {
+		delete(blackboard.nodeState, nodePath)
+		if len(blackboard.nodeState) == 0 {
+			blackboard.nodeState = nil
+		}
+	}
 }
 
 // BlackboardScalar constrains the built-in Go scalar types supported by Key[T].

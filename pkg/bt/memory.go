@@ -549,6 +549,11 @@ func (scope *MemoryScope) Get(key string) (MemoryValue, bool) {
 }
 
 // Set writes a value directly into the committed scope from host Go code.
+//
+// Set is a no-op when scope is nil (such as an uninitialized scope returned by
+// Blackboard.Shared or Blackboard.NodeState). Host Go code writing to a
+// Blackboard should use Blackboard.SetSharedValue or
+// Blackboard.SetNodeStateValue instead.
 func (scope *MemoryScope) Set(key string, value MemoryValue) {
 	if scope == nil {
 		return
