@@ -459,7 +459,7 @@ func (registry *Registry[B, E, P]) verifyLuaChunkCallable(
 	if argsErr != nil {
 		return argsErr
 	}
-	_, callErr := probeVM.Call(
+	_, callErr := probeVM.Call1(
 		chunk,
 		luascript.CallOptions{},
 		probeContext,
