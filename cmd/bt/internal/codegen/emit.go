@@ -441,19 +441,26 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, resolver strin
 
 			case parameter.Type.Record != "":
 				// A plain record parameter is a table the leaf authors, decoded
-				// against the declared shape.
+				// straight from a zero-copy TableView into caller-owned stack
+				// storage.
 				helpers["record:"+parameter.Type.Record] = true
-				fmt.Fprintf(buffer, "\t\t\t%s, err := %sFromLua(call.Arg(%d), %d)\n",
-					local, lowerFirst(parameter.Type.Record), luaIndex, luaIndex)
+				lower := lowerFirst(parameter.Type.Record)
+				storage := local + "Storage"
+				present := local + "Present"
+				fmt.Fprintf(buffer, "\t\t\tvar %s %sStorage\n", storage, lower)
+				fmt.Fprintf(buffer, "\t\t\t%s, err := %sFromLuaCall(call, %d, &%s)\n",
+					present, lower, luaIndex, storage)
 				fmt.Fprintf(buffer, "\t\t\tif err != nil {\n\t\t\t\treturn luascript.Nil(), err\n\t\t\t}\n")
 				if parameter.Type.Nullable {
+					fmt.Fprintf(buffer, "\t\t\tvar %s *%s\n", local, parameter.Type.Record)
+					fmt.Fprintf(buffer, "\t\t\tif %s {\n\t\t\t\t%s = &%s.value\n\t\t\t}\n", present, local, storage)
 					arguments = append(arguments, local)
 				} else {
-					fmt.Fprintf(buffer, "\t\t\tif %s == nil {\n", local)
+					fmt.Fprintf(buffer, "\t\t\tif !%s {\n", present)
 					fmt.Fprintf(buffer, "\t\t\t\treturn luascript.Nil(), fmt.Errorf(\"argument #%%d: %%s is required\", %d, %q)\n",
 						luaIndex+1, parameter.Type.Record)
 					fmt.Fprintf(buffer, "\t\t\t}\n")
-					arguments = append(arguments, "*"+local)
+					arguments = append(arguments, storage+".value")
 				}
 				luaIndex++
 				continue
@@ -698,7 +705,11 @@ func emitRecordDecoders(buffer *bytes.Buffer, records []Record, requested map[st
 	}
 
 	// Pull in nested records, so a decoder never calls one that was not written.
+	// Track cyclic record edges so a self-referential pointer field falls back
+	// to heap allocation rather than forming an illegal recursive storage struct.
 	needed := map[string]bool{}
+	inStack := map[string]bool{}
+	cyclicEdges := map[string]bool{}
 	var reach func(name string) error
 	reach = func(name string) error {
 		if needed[name] {
@@ -709,6 +720,8 @@ func emitRecordDecoders(buffer *bytes.Buffer, records []Record, requested map[st
 			return fmt.Errorf("bt codegen: no record named %s to decode", name)
 		}
 		needed[name] = true
+		inStack[name] = true
+		defer delete(inStack, name)
 		for _, field := range record.Fields {
 			if field.Type.Record == "" {
 				continue
@@ -719,6 +732,10 @@ func emitRecordDecoders(buffer *bytes.Buffer, records []Record, requested map[st
 						"decoded yet; take the list as a separate parameter, or accept the record as "+
 						"bt.Handle[%s] so Lua passes one this host made",
 					record.GoName, field.GoName, field.Type.Record, record.GoName)
+			}
+			if inStack[field.Type.Record] {
+				cyclicEdges[record.GoName+"."+field.GoName] = true
+				continue
 			}
 			if err := reach(field.Type.Record); err != nil {
 				return err
@@ -739,61 +756,132 @@ func emitRecordDecoders(buffer *bytes.Buffer, records []Record, requested map[st
 		if !needed[record.GoName] {
 			continue
 		}
-		if err := emitRecordDecoder(buffer, record); err != nil {
+		if err := emitRecordDecoder(buffer, record, requested[record.GoName], cyclicEdges); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func emitRecordDecoder(buffer *bytes.Buffer, record Record) error {
+func emitRecordDecoder(buffer *bytes.Buffer, record Record, topLevel bool, cyclicEdges map[string]bool) error {
 	lower := lowerFirst(record.GoName)
-	fmt.Fprintf(buffer, "// %sFromLua decodes %s from the table a leaf authored. A key the\n",
+	storageType := lower + "Storage"
+
+	fmt.Fprintf(buffer, "// %s co-locates %s and backing storage for its optional fields so\n",
+		storageType, record.GoName)
+	fmt.Fprintf(buffer, "// callers avoid separate per-field heap allocations.\n")
+	fmt.Fprintf(buffer, "type %s struct {\n", storageType)
+	fmt.Fprintf(buffer, "\tvalue %s\n", record.GoName)
+	for _, field := range record.Fields {
+		if field.Type.Record != "" {
+			if cyclicEdges[record.GoName+"."+field.GoName] {
+				continue
+			}
+			fmt.Fprintf(buffer, "\tfield%s %sStorage\n", field.GoName, lowerFirst(field.Type.Record))
+			continue
+		}
+		if !field.Type.Nullable {
+			continue
+		}
+		if field.Type.Element == nil {
+			return fmt.Errorf("bt codegen: %s.%s is a pointer with no element type", record.GoName, field.GoName)
+		}
+		fmt.Fprintf(buffer, "\tfield%s %s\n", field.GoName, field.Type.Element.GoName)
+	}
+	fmt.Fprintf(buffer, "}\n\n")
+
+	if topLevel {
+		fmt.Fprintf(buffer, "// %sFromLuaCall decodes %s from a zero-copy table argument into storage.\n",
+			lower, record.GoName)
+		fmt.Fprintf(buffer, "func %sFromLuaCall(call *bt.HostCall, argument int, storage *%s) (bool, error) {\n",
+			lower, storageType)
+		fmt.Fprintf(buffer, "\tif view, ok := call.TableArg(argument); ok {\n")
+		fmt.Fprintf(buffer, "\t\treturn true, %sFromLua(view, argument, storage)\n\t}\n", lower)
+		fmt.Fprintf(buffer, "\tvalue := call.Arg(argument)\n")
+		fmt.Fprintf(buffer, "\tif value.IsNil() {\n\t\treturn false, nil\n\t}\n")
+		fmt.Fprintf(buffer, "\treturn false, fmt.Errorf(\"argument #%%d: %%w\", argument+1, bt.LuaRecordExpectedTableError(%q, value))\n",
+			record.GoName)
+		fmt.Fprintf(buffer, "}\n\n")
+	}
+
+	fmt.Fprintf(buffer, "// %sFromLua decodes %s from the table a leaf authored into storage. A key\n",
 		lower, record.GoName)
-	fmt.Fprintf(buffer, "// declaration does not name, a member of the wrong type, and a member the\n")
+	fmt.Fprintf(buffer, "// the declaration does not name, a member of the wrong type, and a member the\n")
 	fmt.Fprintf(buffer, "// table omits that is not a pointer are each refused, so which keys a leaf\n")
 	fmt.Fprintf(buffer, "// may leave out is exactly what the editor's class says. Rules about which\n")
 	fmt.Fprintf(buffer, "// combinations are meaningful stay with %s itself.\n", record.GoName)
-	fmt.Fprintf(buffer, "func %sFromLua(value luascript.Value, argument int) (*%s, error) {\n",
-		lower, record.GoName)
-	fmt.Fprintf(buffer, "\tif value.IsNil() {\n\t\treturn nil, nil\n\t}\n")
-	fmt.Fprintf(buffer, "\tmembers, err := bt.LuaRecordFields(value, %q, %sFields)\n", record.GoName, lower)
-	fmt.Fprintf(buffer, "\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"argument #%%d: %%w\", argument+1, err)\n\t}\n")
-	fmt.Fprintf(buffer, "\tdecoded := &%s{}\n", record.GoName)
+	fmt.Fprintf(buffer, "func %sFromLua(view luascript.TableView, argument int, storage *%s) error {\n",
+		lower, storageType)
+
+	if len(record.Fields) == 0 {
+		fmt.Fprintf(buffer, "\tif view.Len() != 0 {\n")
+		fmt.Fprintf(buffer, "\t\treturn bt.LuaRecordCheckUnknownKeys(view, argument, %q, %sFields)\n",
+			record.GoName, lower)
+		fmt.Fprintf(buffer, "\t}\n\treturn nil\n}\n\n")
+		return nil
+	}
+
+	fmt.Fprintf(buffer, "\tdecoded := &storage.value\n")
+	fmt.Fprintf(buffer, "\tmatched := 0\n")
 
 	for _, field := range record.Fields {
-		fmt.Fprintf(buffer, "\tif member, present := members.Get(%q); present && !member.IsNil() {\n", field.LuaName)
-		assignment, err := recordFieldDecode(record, field)
+		snippet, err := recordFieldDecode(record, field, cyclicEdges[record.GoName+"."+field.GoName])
 		if err != nil {
 			return err
 		}
-		fmt.Fprint(buffer, assignment)
-		if field.Type.Nullable {
-			fmt.Fprintf(buffer, "\t}\n")
-			continue
-		}
-		// A field Go cannot leave absent is required, which is also how the
-		// field is declared to an editor.
-		fmt.Fprintf(buffer, "\t} else {\n\t\treturn nil, bt.LuaRecordMissing(%q, %q)\n\t}\n",
-			record.GoName, field.LuaName)
+		fmt.Fprint(buffer, snippet)
 	}
-	fmt.Fprintf(buffer, "\treturn decoded, nil\n}\n\n")
+	fmt.Fprintf(buffer, "\tif matched != view.Len() {\n")
+	fmt.Fprintf(buffer, "\t\treturn bt.LuaRecordCheckUnknownKeys(view, argument, %q, %sFields)\n",
+		record.GoName, lower)
+	fmt.Fprintf(buffer, "\t}\n\treturn nil\n}\n\n")
 	return nil
 }
 
-// recordFieldDecode renders the body that reads one declared member into its Go
-// field, returning an error for a shape the decoder cannot express.
-func recordFieldDecode(record Record, field RecordField) (string, error) {
+// recordFieldDecode renders the statements that read one declared member from a
+// zero-copy TableView into storage, returning an error for a shape the decoder
+// cannot express.
+func recordFieldDecode(record Record, field RecordField, cyclic bool) (string, error) {
 	class, name := record.GoName, field.LuaName
+	lower := lowerFirst(record.GoName)
 	target := "decoded." + field.GoName
-	fail := "\t\tif err != nil {\n\t\t\treturn nil, err\n\t\t}\n"
+	var snippet bytes.Buffer
 
 	if field.Type.Record != "" {
-		nested := fmt.Sprintf("\t\tnested, err := %sFromLua(member, argument)\n", lowerFirst(field.Type.Record))
-		if field.Type.Nullable {
-			return nested + fail + fmt.Sprintf("\t\t%s = nested\n", target), nil
+		nestedLower := lowerFirst(field.Type.Record)
+		fmt.Fprintf(&snippet, "\tif nestedView, ok := view.Table(%q); ok {\n", name)
+		fmt.Fprintf(&snippet, "\t\tmatched++\n")
+		if cyclic {
+			fmt.Fprintf(&snippet, "\t\tnestedStorage := new(%sStorage)\n", nestedLower)
+			fmt.Fprintf(&snippet, "\t\tif err := %sFromLua(nestedView, argument, nestedStorage); err != nil {\n\t\t\treturn err\n\t\t}\n",
+				nestedLower)
+			fmt.Fprintf(&snippet, "\t\t%s = &nestedStorage.value\n", target)
+		} else {
+			fmt.Fprintf(&snippet, "\t\tif err := %sFromLua(nestedView, argument, &storage.field%s); err != nil {\n\t\t\treturn err\n\t\t}\n",
+				nestedLower, field.GoName)
+			if field.Type.Nullable {
+				fmt.Fprintf(&snippet, "\t\t%s = &storage.field%s.value\n", target, field.GoName)
+			} else {
+				fmt.Fprintf(&snippet, "\t\t%s = storage.field%s.value\n", target, field.GoName)
+			}
 		}
-		return nested + fail + fmt.Sprintf("\t\t%s = *nested\n", target), nil
+		if field.Type.Nullable {
+			fmt.Fprintf(&snippet, "\t} else if view.Has(%q) {\n", name)
+			fmt.Fprintf(&snippet, "\t\tif err := bt.LuaRecordCheckUnknownKeys(view, argument, %q, %sFields); err != nil {\n\t\t\treturn err\n\t\t}\n",
+				class, lower)
+			fmt.Fprintf(&snippet, "\t\tmember, _ := view.Get(%q)\n", name)
+			fmt.Fprintf(&snippet, "\t\treturn fmt.Errorf(\"argument #%%d: %%w\", argument+1, bt.LuaRecordExpectedTableError(%q, member))\n\t}\n",
+				field.Type.Record)
+		} else {
+			fmt.Fprintf(&snippet, "\t} else {\n")
+			fmt.Fprintf(&snippet, "\t\tif err := bt.LuaRecordCheckUnknownKeys(view, argument, %q, %sFields); err != nil {\n\t\t\treturn err\n\t\t}\n",
+				class, lower)
+			fmt.Fprintf(&snippet, "\t\tif member, present := view.Get(%q); present && !member.IsNil() {\n", name)
+			fmt.Fprintf(&snippet, "\t\t\treturn fmt.Errorf(\"argument #%%d: %%w\", argument+1, bt.LuaRecordExpectedTableError(%q, member))\n\t\t}\n",
+				field.Type.Record)
+			fmt.Fprintf(&snippet, "\t\treturn bt.LuaRecordMissing(%q, %q)\n\t}\n", class, name)
+		}
+		return snippet.String(), nil
 	}
 	if strings.HasPrefix(field.Type.API, "list<") {
 		return "", fmt.Errorf(
@@ -809,25 +897,48 @@ func recordFieldDecode(record Record, field RecordField) (string, error) {
 		elementType = *field.Type.Element
 	}
 
-	var read string
+	var getter, want string
 	switch {
 	case elementType.API == "bool":
-		read = fmt.Sprintf("\t\tdecodedMember, err := bt.LuaRecordBool(%q, %q, member)\n", class, name)
+		getter, want = "Bool", "a boolean"
 	case elementType.API == "string" || elementType.Enum:
-		read = fmt.Sprintf("\t\tdecodedMember, err := bt.LuaRecordString(%q, %q, member)\n", class, name)
+		getter, want = "String", "a string"
 	case elementType.API == "float32" || elementType.API == "float64":
-		read = fmt.Sprintf("\t\tdecodedMember, err := bt.LuaRecordFloat(%q, %q, member)\n", class, name)
+		getter, want = "Float", "a number"
 	case elementType.API == "int32" || elementType.API == "int64":
-		read = fmt.Sprintf("\t\tdecodedMember, err := bt.LuaRecordInt(%q, %q, member, %d, %d)\n",
-			class, name, elementType.Minimum, elementType.Maximum)
+		getter, want = "Int", "an integer"
 	default:
 		return "", fmt.Errorf("bt codegen: %s.%s has type %s, which cannot be decoded from a table",
 			record.GoName, field.GoName, field.Type.API)
 	}
 
-	converted := elementType.GoName + "(decodedMember)"
-	if field.Type.Nullable {
-		return read + fail + fmt.Sprintf("\t\tconverted := %s\n\t\t%s = &converted\n", converted, target), nil
+	fmt.Fprintf(&snippet, "\tif raw, ok := view.%s(%q); ok {\n", getter, name)
+	fmt.Fprintf(&snippet, "\t\tmatched++\n")
+	if elementType.API == "float32" || elementType.API == "float64" {
+		fmt.Fprintf(&snippet, "\t\tif err := bt.LuaRecordCheckFiniteFloat(%q, %q, raw); err != nil {\n\t\t\treturn err\n\t\t}\n",
+			class, name)
+	} else if narrows(elementType) {
+		fmt.Fprintf(&snippet, "\t\tif raw < %d || raw > %d {\n", elementType.Minimum, elementType.Maximum)
+		fmt.Fprintf(&snippet, "\t\t\treturn bt.LuaRecordIntRangeError(%q, %q, raw, %d, %d)\n\t\t}\n",
+			class, name, elementType.Minimum, elementType.Maximum)
 	}
-	return read + fail + fmt.Sprintf("\t\t%s = %s\n", target, converted), nil
+	converted := castArgument(elementType, "raw")
+	if field.Type.Nullable {
+		fmt.Fprintf(&snippet, "\t\tstorage.field%s = %s\n\t\t%s = &storage.field%s\n",
+			field.GoName, converted, target, field.GoName)
+		fmt.Fprintf(&snippet, "\t} else if view.Has(%q) {\n", name)
+		fmt.Fprintf(&snippet, "\t\tif err := bt.LuaRecordCheckUnknownKeys(view, argument, %q, %sFields); err != nil {\n\t\t\treturn err\n\t\t}\n",
+			class, lower)
+		fmt.Fprintf(&snippet, "\t\tmember, _ := view.Get(%q)\n", name)
+		fmt.Fprintf(&snippet, "\t\treturn bt.LuaRecordTypeError(%q, %q, %q, member)\n\t}\n", class, name, want)
+	} else {
+		fmt.Fprintf(&snippet, "\t\t%s = %s\n", target, converted)
+		fmt.Fprintf(&snippet, "\t} else {\n")
+		fmt.Fprintf(&snippet, "\t\tif err := bt.LuaRecordCheckUnknownKeys(view, argument, %q, %sFields); err != nil {\n\t\t\treturn err\n\t\t}\n",
+			class, lower)
+		fmt.Fprintf(&snippet, "\t\tif member, present := view.Get(%q); present && !member.IsNil() {\n", name)
+		fmt.Fprintf(&snippet, "\t\t\treturn bt.LuaRecordTypeError(%q, %q, %q, member)\n\t\t}\n", class, name, want)
+		fmt.Fprintf(&snippet, "\t\treturn bt.LuaRecordMissing(%q, %q)\n\t}\n", class, name)
+	}
+	return snippet.String(), nil
 }

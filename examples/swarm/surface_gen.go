@@ -658,14 +658,15 @@ func RegisterActions[B any](bridge *bt.LuaBridge[B, *World], resolve func(*bt.Lu
 		Description: "Signal stages a call to nearby allies unless no visible contact matches the request's wound filter, so a leaf can express a guard without two round trips.",
 	}, luascript.Bool(false),
 		func(session *bt.LuaSession[B, *World], call *bt.HostCall) (luascript.Value, error) {
-			arg0, err := signalRequestFromLua(call.Arg(0), 0)
+			var arg0Storage signalRequestStorage
+			arg0Present, err := signalRequestFromLuaCall(call, 0, &arg0Storage)
 			if err != nil {
 				return luascript.Nil(), err
 			}
-			if arg0 == nil {
+			if !arg0Present {
 				return luascript.Nil(), fmt.Errorf("argument #%d: %s is required", 1, "SignalRequest")
 			}
-			result := resolve(session).Signal(bt.SessionIntents(session), *arg0)
+			result := resolve(session).Signal(bt.SessionIntents(session), arg0Storage.value)
 			return luascript.Bool(result), nil
 		})
 }
@@ -805,76 +806,122 @@ func RegisterTownMethods[E any](bridge *bt.LuaBridge[Town, E], resolve func(*bt.
 		})
 }
 
-// signalRequestFromLua decodes SignalRequest from the table a leaf authored. A key the
-// declaration does not name, a member of the wrong type, and a member the
+// signalRequestStorage co-locates SignalRequest and backing storage for its optional fields so
+// callers avoid separate per-field heap allocations.
+type signalRequestStorage struct {
+	value      SignalRequest
+	fieldRange int32
+	fieldWound woundFilterStorage
+}
+
+// signalRequestFromLuaCall decodes SignalRequest from a zero-copy table argument into storage.
+func signalRequestFromLuaCall(call *bt.HostCall, argument int, storage *signalRequestStorage) (bool, error) {
+	if view, ok := call.TableArg(argument); ok {
+		return true, signalRequestFromLua(view, argument, storage)
+	}
+	value := call.Arg(argument)
+	if value.IsNil() {
+		return false, nil
+	}
+	return false, fmt.Errorf("argument #%d: %w", argument+1, bt.LuaRecordExpectedTableError("SignalRequest", value))
+}
+
+// signalRequestFromLua decodes SignalRequest from the table a leaf authored into storage. A key
+// the declaration does not name, a member of the wrong type, and a member the
 // table omits that is not a pointer are each refused, so which keys a leaf
 // may leave out is exactly what the editor's class says. Rules about which
 // combinations are meaningful stay with SignalRequest itself.
-func signalRequestFromLua(value luascript.Value, argument int) (*SignalRequest, error) {
-	if value.IsNil() {
-		return nil, nil
-	}
-	members, err := bt.LuaRecordFields(value, "SignalRequest", signalRequestFields)
-	if err != nil {
-		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
-	}
-	decoded := &SignalRequest{}
-	if member, present := members.Get("stance"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordString("SignalRequest", "stance", member)
-		if err != nil {
-			return nil, err
-		}
-		decoded.Stance = Stance(decodedMember)
+func signalRequestFromLua(view luascript.TableView, argument int, storage *signalRequestStorage) error {
+	decoded := &storage.value
+	matched := 0
+	if raw, ok := view.String("stance"); ok {
+		matched++
+		decoded.Stance = Stance(raw)
 	} else {
-		return nil, bt.LuaRecordMissing("SignalRequest", "stance")
-	}
-	if member, present := members.Get("range"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordInt("SignalRequest", "range", member, -2147483648, 2147483647)
-		if err != nil {
-			return nil, err
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "SignalRequest", signalRequestFields); err != nil {
+			return err
 		}
-		converted := int32(decodedMember)
-		decoded.Range = &converted
-	}
-	if member, present := members.Get("wound"); present && !member.IsNil() {
-		nested, err := woundFilterFromLua(member, argument)
-		if err != nil {
-			return nil, err
+		if member, present := view.Get("stance"); present && !member.IsNil() {
+			return bt.LuaRecordTypeError("SignalRequest", "stance", "a string", member)
 		}
-		decoded.Wound = nested
+		return bt.LuaRecordMissing("SignalRequest", "stance")
 	}
-	return decoded, nil
+	if raw, ok := view.Int("range"); ok {
+		matched++
+		if raw < -2147483648 || raw > 2147483647 {
+			return bt.LuaRecordIntRangeError("SignalRequest", "range", raw, -2147483648, 2147483647)
+		}
+		storage.fieldRange = int32(raw)
+		decoded.Range = &storage.fieldRange
+	} else if view.Has("range") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "SignalRequest", signalRequestFields); err != nil {
+			return err
+		}
+		member, _ := view.Get("range")
+		return bt.LuaRecordTypeError("SignalRequest", "range", "an integer", member)
+	}
+	if nestedView, ok := view.Table("wound"); ok {
+		matched++
+		if err := woundFilterFromLua(nestedView, argument, &storage.fieldWound); err != nil {
+			return err
+		}
+		decoded.Wound = &storage.fieldWound.value
+	} else if view.Has("wound") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "SignalRequest", signalRequestFields); err != nil {
+			return err
+		}
+		member, _ := view.Get("wound")
+		return fmt.Errorf("argument #%d: %w", argument+1, bt.LuaRecordExpectedTableError("WoundFilter", member))
+	}
+	if matched != view.Len() {
+		return bt.LuaRecordCheckUnknownKeys(view, argument, "SignalRequest", signalRequestFields)
+	}
+	return nil
 }
 
-// woundFilterFromLua decodes WoundFilter from the table a leaf authored. A key the
-// declaration does not name, a member of the wrong type, and a member the
+// woundFilterStorage co-locates WoundFilter and backing storage for its optional fields so
+// callers avoid separate per-field heap allocations.
+type woundFilterStorage struct {
+	value            WoundFilter
+	fieldID          string
+	fieldMinSeverity float64
+}
+
+// woundFilterFromLua decodes WoundFilter from the table a leaf authored into storage. A key
+// the declaration does not name, a member of the wrong type, and a member the
 // table omits that is not a pointer are each refused, so which keys a leaf
 // may leave out is exactly what the editor's class says. Rules about which
 // combinations are meaningful stay with WoundFilter itself.
-func woundFilterFromLua(value luascript.Value, argument int) (*WoundFilter, error) {
-	if value.IsNil() {
-		return nil, nil
-	}
-	members, err := bt.LuaRecordFields(value, "WoundFilter", woundFilterFields)
-	if err != nil {
-		return nil, fmt.Errorf("argument #%d: %w", argument+1, err)
-	}
-	decoded := &WoundFilter{}
-	if member, present := members.Get("id"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordString("WoundFilter", "id", member)
-		if err != nil {
-			return nil, err
+func woundFilterFromLua(view luascript.TableView, argument int, storage *woundFilterStorage) error {
+	decoded := &storage.value
+	matched := 0
+	if raw, ok := view.String("id"); ok {
+		matched++
+		storage.fieldID = raw
+		decoded.ID = &storage.fieldID
+	} else if view.Has("id") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "WoundFilter", woundFilterFields); err != nil {
+			return err
 		}
-		converted := string(decodedMember)
-		decoded.ID = &converted
+		member, _ := view.Get("id")
+		return bt.LuaRecordTypeError("WoundFilter", "id", "a string", member)
 	}
-	if member, present := members.Get("min_severity"); present && !member.IsNil() {
-		decodedMember, err := bt.LuaRecordFloat("WoundFilter", "min_severity", member)
-		if err != nil {
-			return nil, err
+	if raw, ok := view.Float("min_severity"); ok {
+		matched++
+		if err := bt.LuaRecordCheckFiniteFloat("WoundFilter", "min_severity", raw); err != nil {
+			return err
 		}
-		converted := float64(decodedMember)
-		decoded.MinSeverity = &converted
+		storage.fieldMinSeverity = raw
+		decoded.MinSeverity = &storage.fieldMinSeverity
+	} else if view.Has("min_severity") {
+		if err := bt.LuaRecordCheckUnknownKeys(view, argument, "WoundFilter", woundFilterFields); err != nil {
+			return err
+		}
+		member, _ := view.Get("min_severity")
+		return bt.LuaRecordTypeError("WoundFilter", "min_severity", "a number", member)
 	}
-	return decoded, nil
+	if matched != view.Len() {
+		return bt.LuaRecordCheckUnknownKeys(view, argument, "WoundFilter", woundFilterFields)
+	}
+	return nil
 }

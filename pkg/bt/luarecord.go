@@ -16,24 +16,43 @@ import (
 // LuaRecord is a validated read-only view of a Lua table matching a declared
 // record shape.
 type LuaRecord struct {
-	value luascript.Value
+	value  luascript.Value
+	view   luascript.TableView
+	isView bool
 }
 
 // Get returns the member stored under key and whether it is present, reading
 // directly from the underlying table without cloning.
 func (record LuaRecord) Get(key string) (luascript.Value, bool) {
+	if record.isView {
+		return record.view.Get(key)
+	}
 	return record.value.TableGet(key)
 }
 
 // Len returns the number of entries in the underlying table.
 func (record LuaRecord) Len() int {
+	if record.isView {
+		return record.view.Len()
+	}
 	return record.value.TableLen()
 }
 
 // Entries iterates over the key-value entries in the underlying table without
 // cloning. Iteration order is unspecified.
 func (record LuaRecord) Entries() iter.Seq2[string, luascript.Value] {
+	if record.isView {
+		return func(yield func(string, luascript.Value) bool) {
+			record.view.ForEachString(yield)
+		}
+	}
 	return record.value.TableEntries()
+}
+
+// TableView returns the underlying zero-copy luascript.TableView when this
+// record was validated directly from a HostCall table argument.
+func (record LuaRecord) TableView() (luascript.TableView, bool) {
+	return record.view, record.isView
 }
 
 // LuaRecordError reports a table a leaf passed to a host call that does not
@@ -106,6 +125,104 @@ func LuaRecordFields(
 		}
 	}
 	return LuaRecord{value: value}, nil
+}
+
+// LuaRecordTableView validates a zero-copy luascript.TableView against a
+// declared field list without decoding the table into a detached map or slice.
+func LuaRecordTableView(
+	view luascript.TableView,
+	class string,
+	declared []LuaFieldDoc,
+) (LuaRecord, error) {
+	if !view.Valid() {
+		return LuaRecord{}, &LuaRecordError{
+			Class:  class,
+			Reason: "expected a table, got nil",
+		}
+	}
+	if err := validateLuaRecordTableView(view, class, declared); err != nil {
+		return LuaRecord{}, err
+	}
+	return LuaRecord{view: view, isView: true}, nil
+}
+
+// LuaRecordCheckUnknownKeys validates that every key in view is a string naming
+// a declared field, wrapping any mismatch with the one-based argument position.
+// Generated decoders call it only when the matched field count differs from
+// view.Len() or before reporting a field-level error, keeping the happy path
+// free of table iteration.
+func LuaRecordCheckUnknownKeys(
+	view luascript.TableView,
+	argument int,
+	class string,
+	declared []LuaFieldDoc,
+) error {
+	if err := validateLuaRecordTableView(view, class, declared); err != nil {
+		return fmt.Errorf("argument #%d: %w", argument+1, err)
+	}
+	return nil
+}
+
+func validateLuaRecordTableView(
+	view luascript.TableView,
+	class string,
+	declared []LuaFieldDoc,
+) error {
+	length := view.Len()
+	if length == 0 {
+		return nil
+	}
+	if view.SeqLen() == length {
+		return &LuaRecordError{
+			Class:  class,
+			Reason: "expected a table, got list",
+		}
+	}
+	const linearFieldLimit = 16
+	var allowed map[string]struct{}
+	if len(declared) > linearFieldLimit {
+		allowed = make(map[string]struct{}, len(declared))
+		for _, field := range declared {
+			allowed[field.Name] = struct{}{}
+		}
+	}
+	var unknownKey string
+	hasUnknown := false
+	var nonStringKind string
+	hasNonString := false
+	view.ForEach(func(key, _ luascript.Value) bool {
+		keyStr, isString := key.AsString()
+		if !isString {
+			nonStringKind = key.Kind().String()
+			hasNonString = true
+			return false
+		}
+		var known bool
+		if allowed != nil {
+			_, known = allowed[keyStr]
+		} else {
+			known = isDeclaredField(declared, keyStr)
+		}
+		if !known && (!hasUnknown || keyStr < unknownKey) {
+			unknownKey = keyStr
+			hasUnknown = true
+		}
+		return true
+	})
+	if hasNonString {
+		return &LuaRecordError{
+			Class:  class,
+			Reason: fmt.Sprintf("expected string keys, got %s", nonStringKind),
+		}
+	}
+	if hasUnknown {
+		return &LuaRecordError{
+			Class:  class,
+			Field:  unknownKey,
+			Reason: "no such field; declared fields are " + declaredFieldNames(declared),
+		}
+	}
+	return nil
 }
 
 func isDeclaredField(declared []LuaFieldDoc, name string) bool {
@@ -191,16 +308,56 @@ func luaRecordWanted(want string, got luascript.Value) string {
 	return fmt.Sprintf("expected %s, got %s", want, got.Kind())
 }
 
+// LuaRecordExpectedTableError reports a non-table value passed where a declared
+// record table was expected.
+func LuaRecordExpectedTableError(class string, got luascript.Value) error {
+	return &LuaRecordError{
+		Class:  class,
+		Reason: fmt.Sprintf("expected a table, got %s", got.Kind()),
+	}
+}
+
+// LuaRecordTypeError reports a declared member whose Lua value has the wrong
+// type.
+func LuaRecordTypeError(class, field, want string, got luascript.Value) error {
+	return &LuaRecordError{
+		Class:  class,
+		Field:  field,
+		Reason: luaRecordWanted(want, got),
+	}
+}
+
+// LuaRecordIntRangeError reports an integer member outside its Go type's bounds.
+func LuaRecordIntRangeError(class, field string, number, minimum, maximum int64) error {
+	return &LuaRecordError{
+		Class:  class,
+		Field:  field,
+		Reason: fmt.Sprintf("integer %d is outside [%d, %d]", number, minimum, maximum),
+	}
+}
+
+// LuaRecordCheckFiniteFloat rejects NaN and infinite floating-point members.
+func LuaRecordCheckFiniteFloat(class, field string, number float64) error {
+	if math.IsNaN(number) || math.IsInf(number, 0) {
+		return &LuaRecordError{Class: class, Field: field, Reason: "expected a finite number"}
+	}
+	return nil
+}
+
 // ArgRecordFields validates a table argument at zero-based index against a
-// declared field list. It is LuaRecordFields applied to one argument.
+// declared field list without decoding the table into a detached map. It is
+// LuaRecordTableView applied to one argument.
 func (call *HostCall) ArgRecordFields(
 	index int,
 	class string,
 	declared []LuaFieldDoc,
 ) (LuaRecord, error) {
-	fields, err := LuaRecordFields(call.Arg(index), class, declared)
-	if err != nil {
-		return LuaRecord{}, fmt.Errorf("argument #%d: %w", index+1, err)
+	if view, ok := call.TableArg(index); ok {
+		fields, err := LuaRecordTableView(view, class, declared)
+		if err != nil {
+			return LuaRecord{}, fmt.Errorf("argument #%d: %w", index+1, err)
+		}
+		return fields, nil
 	}
-	return fields, nil
+	return LuaRecord{}, fmt.Errorf("argument #%d: %w", index+1, LuaRecordExpectedTableError(class, call.Arg(index)))
 }

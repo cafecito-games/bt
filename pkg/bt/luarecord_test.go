@@ -298,3 +298,179 @@ func BenchmarkLuaRecordFields(b *testing.B) {
 		}
 	}
 }
+
+func TestHostCallTableArgAndLuaRecordTableView(t *testing.T) {
+	t.Parallel()
+
+	// Nil HostCall returns zero TableView and false.
+	var nilCall *bt.HostCall
+	view, ok := nilCall.TableArg(0)
+	assert.False(t, ok)
+	assert.False(t, view.Valid())
+
+	// Zero TableView fails validation cleanly.
+	_, err := bt.LuaRecordTableView(luascript.TableView{}, "SignalRequest", nil)
+	var recordErr *bt.LuaRecordError
+	require.ErrorAs(t, err, &recordErr)
+	assert.Equal(t, "SignalRequest", recordErr.Class)
+	assert.Contains(t, recordErr.Reason, "expected a table")
+
+	// Value-backed LuaRecord does not expose a TableView.
+	valueRecord, err := bt.LuaRecordFields(luascript.Table(nil), "Empty", nil)
+	require.NoError(t, err)
+	_, hasView := valueRecord.TableView()
+	assert.False(t, hasView)
+
+	// Error helpers format expected messages.
+	require.ErrorAs(t, bt.LuaRecordExpectedTableError("Req", luascript.Int(1)), &recordErr)
+	assert.Equal(t, "bt: Req: expected a table, got integer", recordErr.Error())
+	require.ErrorAs(t, bt.LuaRecordTypeError("Req", "name", "a string", luascript.Bool(true)), &recordErr)
+	assert.Equal(t, "bt: Req.name: expected a string, got boolean", recordErr.Error())
+	require.ErrorAs(t, bt.LuaRecordIntRangeError("Req", "range", 999, 0, 100), &recordErr)
+	assert.Equal(t, "bt: Req.range: integer 999 is outside [0, 100]", recordErr.Error())
+	require.NoError(t, bt.LuaRecordCheckFiniteFloat("Req", "ratio", 1.5))
+	require.ErrorAs(t, bt.LuaRecordCheckFiniteFloat("Req", "ratio", math.NaN()), &recordErr)
+	assert.Contains(t, recordErr.Reason, "finite number")
+
+	declared := []bt.LuaFieldDoc{
+		{Name: "stance", Type: "string"},
+		{Name: "range", Type: "int32", Nullable: true},
+	}
+
+	bridge, err := bt.NewLuaBridge[bt.Empty, bt.Empty]()
+	require.NoError(t, err)
+
+	var observedStance string
+	var observedRange int64
+	var observedLen int
+	var observedEntries map[string]luascript.Value
+	bridge.Query(
+		"inspect_view",
+		bt.LuaFunctionDoc{
+			Parameters: []bt.LuaFunctionParamDoc{{Name: "request", Type: "table"}},
+			Returns:    "bool",
+		},
+		luascript.Bool(false),
+		func(_ *bt.LuaSession[bt.Empty, bt.Empty], call *bt.HostCall) (luascript.Value, error) {
+			if _, negOK := call.TableArg(-1); negOK {
+				return luascript.Nil(), fmt.Errorf("negative index must fail")
+			}
+			record, recordErr := call.ArgRecordFields(0, "SignalRequest", declared)
+			if recordErr != nil {
+				return luascript.Nil(), recordErr
+			}
+			tableView, isView := record.TableView()
+			if !isView || !tableView.Valid() {
+				return luascript.Nil(), fmt.Errorf("expected valid TableView")
+			}
+			observedLen = record.Len()
+			observedEntries = maps.Collect(record.Entries())
+			observedStance, _ = tableView.String("stance")
+			observedRange, _ = tableView.Int("range")
+			return luascript.Bool(true), nil
+		},
+	)
+
+	registry := bt.NewRegistry[bt.Empty, bt.Empty, bt.Empty]()
+	registry.SetLuaBridge(bridge)
+
+	runLeaf := func(source string) (bt.Status, []bt.LuaFault) {
+		treeSet, compileErr := registry.CompileTreeSet(
+			map[string][]byte{"tree.json": []byte(`{
+				"schema_version": 1,
+				"name": "tree",
+				"root": { "type": "lua:leaf" }
+			}`)},
+			bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
+				Type:       "lua:leaf",
+				APIVersion: bt.LuaLeafAPIVersion,
+				Source:     []byte(source),
+			}}},
+		)
+		require.NoError(t, compileErr)
+		runtime, runtimeErr := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+		require.NoError(t, runtimeErr)
+		status := treeSet.MustBuild("tree", bt.Empty{}).Tick(&bt.Tick[bt.Empty, bt.Empty]{
+			Number:     1,
+			Blackboard: &bt.Blackboard[bt.Empty]{},
+			Lua:        runtime,
+		})
+		return status, runtime.Faults()
+	}
+
+	// Valid table populates fields via zero-copy TableView.
+	status, faults := runLeaf(`
+return function(ctx)
+	if ctx.inspect_view({ stance = "advance", range = 12 }) then
+		return "success"
+	end
+	return "failure"
+end
+`)
+	assert.Equal(t, bt.Success, status)
+	assert.Empty(t, faults)
+	assert.Equal(t, 2, observedLen)
+	assert.Equal(t, "advance", observedStance)
+	assert.Equal(t, int64(12), observedRange)
+	assert.Equal(t, map[string]luascript.Value{
+		"stance": luascript.String("advance"),
+		"range":  luascript.Int(12),
+	}, observedEntries)
+
+	// Empty table is accepted.
+	status, faults = runLeaf(`
+return function(ctx)
+	if ctx.inspect_view({}) then
+		return "success"
+	end
+	return "failure"
+end
+`)
+	assert.Equal(t, bt.Success, status)
+	assert.Empty(t, faults)
+	assert.Equal(t, 0, observedLen)
+
+	// Non-table argument is rejected.
+	status, faults = runLeaf(`
+return function(ctx)
+	ctx.inspect_view("not-a-table")
+	return "success"
+end
+`)
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, faults, 1)
+	assert.Contains(t, faults[0].Detail, "expected a table, got string")
+
+	// Sequence list is rejected as a list.
+	status, faults = runLeaf(`
+return function(ctx)
+	ctx.inspect_view({ 1, 2 })
+	return "success"
+end
+`)
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, faults, 1)
+	assert.Contains(t, faults[0].Detail, "expected a table, got list")
+
+	// Mixed integer and string keys are rejected.
+	status, faults = runLeaf(`
+return function(ctx)
+	ctx.inspect_view({ [1] = "x", stance = "hold" })
+	return "success"
+end
+`)
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, faults, 1)
+	assert.Contains(t, faults[0].Detail, "expected string keys")
+
+	// Multiple unknown keys report the lexicographically smallest key.
+	status, faults = runLeaf(`
+return function(ctx)
+	ctx.inspect_view({ zeta = 1, alpha = 2 })
+	return "success"
+end
+`)
+	assert.Equal(t, bt.Failure, status)
+	require.Len(t, faults, 1)
+	assert.Contains(t, faults[0].Detail, "SignalRequest.alpha")
+}

@@ -153,7 +153,7 @@ func newWorld(visible int) *World {
 		Self:    Vitals{HP: 100, Ammo: 20},
 		Visible: make([]Contact, visible),
 		Orders:  make([]string, 0, 8),
-		Events:  make([]bt.Event, 0, 4),
+		Events:  make([]RecordedEvent, 0, 4),
 	}
 	for index := range world.Visible {
 		// One wound per contact, so the leaf that filters on wounds has

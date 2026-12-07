@@ -38,14 +38,22 @@ func NewBridge() (*bt.LuaBridge[Town, *World], error) {
 	RegisterTownMethods(bridge, NewTownMethods)
 
 	// The engine owns ctx.emit: the name rules, the payload conversion, and the
-	// commit semantics. A host only says where a staged event lands, and an
+	// commit semantics. Using WithEventViewSink reads staged event payloads
+	// synchronously without allocating a map[string]any per emission, and an
 	// event arrives here while the tick is still running, so this appends and
 	// does nothing else.
-	bridge.WithEventSink(func(world *World, event bt.Event) {
+	bridge.WithEventViewSink(func(world *World, event bt.EventView) {
 		if world == nil {
 			return
 		}
-		world.Events = append(world.Events, event)
+		recorded := RecordedEvent{Name: event.Name}
+		if tickVal, ok := event.Payload.Get("tick"); ok {
+			recorded.Tick, _ = tickVal.AsInt()
+		}
+		if sightingsVal, ok := event.Payload.Get("sightings"); ok {
+			recorded.Sightings, _ = sightingsVal.AsInt()
+		}
+		world.Events = append(world.Events, recorded)
 	})
 	return bridge, nil
 }
