@@ -213,6 +213,21 @@ earlier in the list can interrupt a running child when the world changes.
 (a mod, a difficulty tier, a live A/B arm) on top of a base set and validates
 the two together, producing a new immutable set and leaving the base untouched.
 
+### Repeated native evaluation
+
+For a long-lived tree with fixed topology, call `bt.CompileReactive(root, approve)`
+after a successful build. The predicate should accept only known native leaf
+types. The result is an opaque executable and `true`, or the original root and
+`false` for unsupported trees, including Lua and tracing. Tick the returned
+node in either case. Use the normal build for rendering and inspection.
+
+The plan shares the input's leaf instances. Build independently for each
+entity, and compile again when replacing the root. A host that reuses inputs
+must separately ensure that every approved leaf consumes the tick and all
+borrowed data synchronously. See the [measurements and tradeoffs](docs/native-performance.md)
+before opting in. Building takes longer, and short and wide traversals can
+be slower.
+
 ## Lua leaves
 
 A leaf is a `.lua` file plus a JSON manifest declaring its type, parameters, and

@@ -114,6 +114,14 @@ func nativeRegistry() (*bt.Registry[nativeState, bool, bt.Empty], map[string][]b
 }
 
 func BenchmarkNativeBuild(b *testing.B) {
+	benchmarkNativeBuild(b, false)
+}
+
+func BenchmarkReactiveBuild(b *testing.B) {
+	benchmarkNativeBuild(b, true)
+}
+
+func benchmarkNativeBuild(b *testing.B, plan bool) {
 	registry, docs := nativeRegistry()
 	b.Run("compile", func(b *testing.B) {
 		for b.Loop() {
@@ -126,7 +134,7 @@ func BenchmarkNativeBuild(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	build := func(i int) nativeNode { return set.MustBuild(nativeShapes[i%4], bt.Empty{}) }
+	build := func(i int) nativeNode { return benchmarkRoot(set.MustBuild(nativeShapes[i%4], bt.Empty{}), plan) }
 	b.Run("entity", func(b *testing.B) {
 		for i := 0; b.Loop(); i++ {
 			build(i)
@@ -154,6 +162,14 @@ func BenchmarkNativeBuild(b *testing.B) {
 }
 
 func BenchmarkNativeTick(b *testing.B) {
+	benchmarkNativeTick(b, false)
+}
+
+func BenchmarkReactiveTick(b *testing.B) {
+	benchmarkNativeTick(b, true)
+}
+
+func benchmarkNativeTick(b *testing.B, plan bool) {
 	registry, docs := nativeRegistry()
 	for _, shape := range []string{"success", "failure", "running", "deep", "wide"} {
 		docs[shape+".json"] = nativeDocument(shape)
@@ -181,8 +197,9 @@ func BenchmarkNativeTick(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
+					roots[i] = benchmarkRoot(roots[i], plan)
 				} else {
-					roots[i] = set.MustBuild(shape, bt.Empty{})
+					roots[i] = benchmarkRoot(set.MustBuild(shape, bt.Empty{}), plan)
 				}
 				ticks[i] = nativeTick{Blackboard: &bt.Blackboard[nativeState]{Data: nativeState{distances: [8]int{8, 7, 9, 3, 6, 5, 2, 4}}}, Env: name == "scan"}
 			}
@@ -204,6 +221,58 @@ func BenchmarkNativeTick(b *testing.B) {
 			}
 			runtime.KeepAlive(total)
 			b.ReportMetric(float64(visits)/float64(b.N), "visits/op")
+		})
+	}
+}
+
+func benchmarkRoot(n nativeNode, plan bool) nativeNode {
+	if !plan {
+		return n
+	}
+	root, _ := bt.CompileReactive(n, func(n nativeNode) bool { _, ok := n.(*nativeProbe); return ok })
+	return root
+}
+
+// BenchmarkMixedTick checks the cost of ticking a graph that falls back
+// because one branch contains Lua. Both leaves must run on every tick.
+func BenchmarkMixedTick(b *testing.B) {
+	registry, _ := nativeRegistry()
+	registry.SetLuaBridge(bt.MustNewLuaBridge[nativeState, bool]())
+	doc := []byte(`{"schema_version":1,"name":"mixed","root":{"type":"Sequence","children":[
+ {"type":"Probe","params":{"mask":0}},{"type":"lua:ok"}]}}`)
+	set, err := registry.CompileTreeSet(map[string][]byte{"mixed.json": doc}, bt.CompileOptions{
+		LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type: "lua:ok", APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`return function(ctx,args) return "success" end`),
+		}},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, name := range []string{"base", "fallback"} {
+		b.Run(name, func(b *testing.B) {
+			root := set.MustBuild("mixed", bt.Empty{})
+			if name == "fallback" {
+				var compiled bool
+				root, compiled = bt.CompileReactive(root, func(nativeNode) bool { return true })
+				if compiled {
+					b.Fatal("compiled a Lua leaf")
+				}
+			}
+			vm, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+			if err != nil {
+				b.Fatal(err)
+			}
+			tick := &nativeTick{Blackboard: &bt.Blackboard[nativeState]{}, Lua: vm}
+			for b.Loop() {
+				tick.Number++
+				if root.Tick(tick) != bt.Success {
+					b.Fatal("expected success")
+				}
+			}
+			if tick.HostBlackboard().visits != uint64(b.N) || vm.TickExecutionUnitsUsed() == 0 {
+				b.Fatal("missing leaf work")
+			}
 		})
 	}
 }
