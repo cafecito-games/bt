@@ -232,3 +232,47 @@ func benchmarkRoot(n nativeNode, plan bool) nativeNode {
 	root, _ := bt.CompileReactive(n, func(n nativeNode) bool { _, ok := n.(*nativeProbe); return ok })
 	return root
 }
+
+// BenchmarkMixedTick checks the cost of ticking a graph that falls back
+// because one branch contains Lua. Both leaves must run on every tick.
+func BenchmarkMixedTick(b *testing.B) {
+	registry, _ := nativeRegistry()
+	registry.SetLuaBridge(bt.MustNewLuaBridge[nativeState, bool]())
+	doc := []byte(`{"schema_version":1,"name":"mixed","root":{"type":"Sequence","children":[
+ {"type":"Probe","params":{"mask":0}},{"type":"lua:ok"}]}}`)
+	set, err := registry.CompileTreeSet(map[string][]byte{"mixed.json": doc}, bt.CompileOptions{
+		LuaLeaves: []bt.LuaLeafDescriptor{{
+			Type: "lua:ok", APIVersion: bt.LuaLeafAPIVersion,
+			Source: []byte(`return function(ctx,args) return "success" end`),
+		}},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, name := range []string{"base", "fallback"} {
+		b.Run(name, func(b *testing.B) {
+			root := set.MustBuild("mixed", bt.Empty{})
+			if name == "fallback" {
+				var compiled bool
+				root, compiled = bt.CompileReactive(root, func(nativeNode) bool { return true })
+				if compiled {
+					b.Fatal("compiled a Lua leaf")
+				}
+			}
+			vm, err := bt.NewLuaRuntime(bt.DefaultLuaLimits())
+			if err != nil {
+				b.Fatal(err)
+			}
+			tick := &nativeTick{Blackboard: &bt.Blackboard[nativeState]{}, Lua: vm}
+			for b.Loop() {
+				tick.Number++
+				if root.Tick(tick) != bt.Success {
+					b.Fatal("expected success")
+				}
+			}
+			if tick.HostBlackboard().visits != uint64(b.N) || vm.TickExecutionUnitsUsed() == 0 {
+				b.Fatal("missing leaf work")
+			}
+		})
+	}
+}
