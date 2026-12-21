@@ -11,8 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cafecito-games/luascript/pkg/analysis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cafecito-games/bt/pkg/bt"
 )
 
 func writeCLIFixture(t *testing.T) (treePath, luaDir, casesPath string) {
@@ -379,4 +382,143 @@ func TestCodegenExampleIsCurrent(t *testing.T) {
 
 	assert.Equal(t, string(committed), stdout.String(),
 		"examples/codegen/surface_gen.go is stale; regenerate it with `go generate ./examples/codegen`")
+}
+
+func describeOutput(t *testing.T, stdin []byte, flags ...string) []byte {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := runCLI(append([]string{"describe"}, flags...), bytes.NewReader(stdin), &stdout, &stderr)
+	require.Equal(t, exitCodeOK, code, stderr.String())
+	require.Empty(t, stderr.String())
+	return stdout.Bytes()
+}
+
+func TestCLIDescribeLuaContracts(t *testing.T) {
+	t.Parallel()
+
+	var report describeReport
+	require.NoError(t, json.Unmarshal(describeOutput(t, nil, "--json"), &report))
+	api, err := json.Marshal(report.API)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "api.json")
+	require.NoError(t, os.WriteFile(path, api, 0o600))
+
+	sentry := filepath.Join("..", "..", "examples", "sentry")
+	tree := filepath.Join(sentry, "sentry.json")
+	leaf := filepath.Join(sentry, "lua", "raise-alert.json")
+	for _, flags := range [][]string{{"--profile"}, {"--context", "--lua-leaf", leaf, "--tree", tree}} {
+		expected := describeOutput(t, nil, flags...)
+		assert.Equal(t, expected, describeOutput(t, nil, flags...))
+		assert.Equal(t, expected, describeOutput(t, nil, append(flags, "--api", path)...))
+		assert.Equal(t, expected, describeOutput(t, api, append(flags, "--api", "-")...))
+	}
+
+	profile, err := analysis.LoadProfile(describeOutput(t, nil, "--profile"))
+	require.NoError(t, err)
+	manifest, err := os.ReadFile(leaf)
+	require.NoError(t, err)
+	context, err := profile.LoadContext(describeOutput(t, manifest, "--context", "--lua-leaf", "-", "--tree", tree))
+	require.NoError(t, err)
+	assert.Equal(t, analysis.NamedType(analysis.TypeInteger), context.Context().Fields["Args"]["threshold"].Type)
+	assert.Equal(t, analysis.NamedType(analysis.TypeInteger), context.Context().Keys["Shared"]["alert_level"])
+
+	treeData, err := os.ReadFile(tree)
+	require.NoError(t, err)
+	patrol := filepath.Join(sentry, "lua", "patrol.json")
+	context, err = profile.LoadContext(describeOutput(t, treeData, "--context", "--lua-leaf", patrol, "--tree", "-"))
+	require.NoError(t, err)
+	assert.Empty(t, context.Context().Fields["Args"])
+	assert.Contains(t, context.Context().Keys["State"], "steps")
+	assert.Contains(t, context.Context().Keys["Shared"], "alert_level")
+}
+
+func TestCLIDescribeLuaContractsFromHost(t *testing.T) {
+	t.Parallel()
+
+	registry, err := newCLIRegistry(false)
+	require.NoError(t, err)
+	require.NoError(t, registry.RegisterEnum(bt.EnumSpec{
+		Name: "stance", Values: []bt.EnumValue{{Value: "advance"}, {Value: "hold"}},
+	}))
+	spec, err := registry.LuaLeafAPIMetadata()
+	require.NoError(t, err)
+	spec.MemoryValueTypes = append(spec.MemoryValueTypes, bt.MemoryValueTypeDoc{Type: "entity_ref", LuaType: "string"})
+	api, err := json.Marshal(spec)
+	require.NoError(t, err)
+	profile, err := analysis.LoadProfile(describeOutput(t, api, "--profile", "--api", "-"))
+	require.NoError(t, err)
+
+	// There is no Lua source, and this private-only leaf has no tree.
+	manifest := filepath.Join(t.TempDir(), "order.json")
+	require.NoError(t, os.WriteFile(manifest, []byte(`{
+		"type":"lua:order","api_version":1,"source_file":"missing.lua",
+		"params":[{"name":"order","kind":"enum","enum_ref":"stance"}],
+		"state_keys":[{"name":"target","type":"entity_ref"}]
+	}`), 0o600))
+	context, err := profile.LoadContext(describeOutput(t, api, "--context", "--api", "-", "--lua-leaf", manifest))
+	require.NoError(t, err)
+	assert.Equal(t, analysis.UnionType(analysis.LiteralType("advance"), analysis.LiteralType("hold")), context.Context().Fields["Args"]["order"].Type)
+	assert.Equal(t, analysis.NamedType(analysis.TypeString), context.Context().Keys["State"]["target"])
+	assert.NotContains(t, context.Context().Keys, "Shared")
+}
+
+func TestCLIDescribeLuaContractUsage(t *testing.T) {
+	t.Parallel()
+
+	for _, flags := range [][]string{
+		{"--profile", "--json"}, {"--profile", "--definitions"}, {"--profile", "--context"},
+		{"--profile", "--namespace", "Game"}, {"--profile", "--api", "-", "--allow-dynamic-memory"},
+		{"--profile", "--tree", "-"}, {"--lua-leaf", "-"}, {"--context"}, {"--context", "--lua-leaf="},
+		{"--context", "--lua-leaf", "-", "--api", "-"}, {"--context", "--lua-leaf", "-", "--tree", "-"},
+		{"--context", "--lua-leaf", "a", "--tree", "-", "--api", "-"},
+		{"--context", "--lua-leaf", "-", "--lua-leaf", "b"},
+		{"--context", "--lua-leaf", "-", "--tree", "a", "--tree", "b"},
+		{"--profile", "--api", "-", "--api", "b"}, {"--profile", "--api="},
+	} {
+		t.Run(strings.Join(flags, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			stdin := strings.NewReader("untouched")
+			code := runCLI(append([]string{"describe"}, flags...), stdin, &stdout, &stderr)
+			assert.Equal(t, exitCodeUsage, code)
+			assert.Empty(t, stdout.String())
+			assert.NotEmpty(t, stderr.String())
+			assert.Equal(t, len("untouched"), stdin.Len())
+		})
+	}
+}
+
+func TestCLIDescribeLuaContractFailures(t *testing.T) {
+	t.Parallel()
+
+	leaf := filepath.Join("..", "..", "examples", "sentry", "lua", "patrol.json")
+	for _, test := range []struct {
+		name, input, want string
+		flags             []string
+	}{
+		{"unknown field", `{"limits":{"other":1}}`, "other", nil},
+		{"duplicate field", `{"api_version":99,"api_version":1}`, "more than once", nil},
+		{"wrong case", `{"API_VERSION":1}`, "non-canonical", nil},
+		{"unsupported version", `{"api_version":99}`, "99", nil},
+		{"incomplete API", `{"api_version":1,"tree_schema_version":1,"memory_policy":"strict","limits":{"max_source_bytes":1024}}`, "context_fields", nil},
+		{"trailing document", `{} {}`, "trailing", nil},
+		{"bad Unicode", `{"memory_policy":"\uD800"}`, "surrogate", nil},
+		{"oversize", strings.Repeat(" ", maxLuaDeclarationBytes+1), "exceeds", nil},
+		{"deep", strings.Repeat("[", maxLuaDeclarationDepth+1), "nesting", nil},
+		{"missing API", "", "missing.json", []string{"--profile", "--api", filepath.Join(t.TempDir(), "missing.json")}},
+		{"bad manifest", `{"type":"lua:a","api_version":1,"source_file":"../a.lua"}`, "source_file", []string{"--context", "--lua-leaf", "-"}},
+		{"unknown leaf", `{"schema_version":1,"name":"other","root":{"type":"lua:other"}}`, "lua:patrol", []string{"--context", "--lua-leaf", leaf, "--tree", "-"}},
+		{"bad tree", `{"schema_version":1,"name":"bad","root":{"type":"lua:patrol"},"shared_blackboard_keys":[{"name":"alert","type":"missing"}]}`, "missing", []string{"--context", "--lua-leaf", leaf, "--tree", "-"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			flags := test.flags
+			if flags == nil {
+				flags = []string{"--profile", "--api", "-"}
+			}
+			var stdout, stderr bytes.Buffer
+			code := runCLI(append([]string{"describe"}, flags...), strings.NewReader(test.input), &stdout, &stderr)
+			assert.Equal(t, exitCodeFailure, code)
+			assert.Empty(t, stdout.String())
+			assert.Contains(t, stderr.String(), test.want)
+		})
+	}
 }

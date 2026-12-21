@@ -414,7 +414,8 @@ func scanObject(
 		allowEmptyForKey := allowEmptyChildren
 		if objectKind == shapeObjectStruct {
 			childObjectKind = shapeObjectStruct
-			if key == "default" {
+			// Custom memory codecs may publish an empty description.
+			if key == "default" || key == "description" {
 				allowEmptyForKey = true
 			}
 			if isTreeDocument {

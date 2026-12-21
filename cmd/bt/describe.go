@@ -6,7 +6,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 
+	"github.com/cafecito-games/luascript/pkg/analysis"
 	"github.com/spf13/cobra"
 
 	"github.com/cafecito-games/bt/pkg/bt"
@@ -23,55 +25,69 @@ type describeReport struct {
 	Commands []describeCommandDoc `json:"commands"`
 }
 
+func moreThanOne(conditions ...bool) bool {
+	count := 0
+	for _, condition := range conditions {
+		if condition {
+			count++
+		}
+	}
+	return count > 1
+}
+
 func (app *cliApp) newDescribeCommand() *cobra.Command {
 	var allowDynamicMemory bool
-	var definitions bool
+	var definitions, profile, context bool
 	var namespace string
-	var apiPath string
+	var apiPath, manifestPath, treePath string
 
 	command := &cobra.Command{
 		Use:   "describe",
 		Short: "Describe the tree schema, built-in nodes, memory types, Lua API, and resource limits",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			hasAPI := command.Flags().Changed("api")
-			if hasAPI && !definitions {
-				return &cliError{
-					exitCode: exitCodeUsage,
-					message:  "--api requires --definitions",
-				}
+			contract := profile || context
+			var usage string
+			switch {
+			case moreThanOne(definitions, profile, context, app.jsonOutput):
+				usage = "--definitions, --profile, --context and --json are mutually exclusive"
+			case contract && command.Flags().Changed("namespace"):
+				usage = "--namespace is only supported with --definitions"
+			case apiPath != "" && !definitions && !contract:
+				usage = "--api requires --definitions, --profile or --context"
+			case apiPath != "" && allowDynamicMemory:
+				usage = "--api and --allow-dynamic-memory are mutually exclusive"
+			case context && manifestPath == "":
+				usage = "--context requires one --lua-leaf manifest"
+			case !context && (manifestPath != "" || treePath != ""):
+				usage = "--lua-leaf and --tree require --context"
+			case moreThanOne(apiPath == "-", manifestPath == "-", treePath == "-"):
+				usage = "only one of --api, --lua-leaf and --tree may use stdin"
 			}
-			if hasAPI && allowDynamicMemory {
-				return &cliError{
-					exitCode: exitCodeUsage,
-					message:  "--api and --allow-dynamic-memory are mutually exclusive",
+			if usage != "" {
+				if contract {
+					_, _ = fmt.Fprintln(app.stderr, usage)
 				}
-			}
-			if definitions && app.jsonOutput {
-				return &cliError{
-					exitCode: exitCodeUsage,
-					message:  "--definitions and --json are mutually exclusive",
-				}
+				return &cliError{exitCode: exitCodeUsage, message: usage, reported: contract}
 			}
 
 			var (
 				spec bt.LuaLeafAPISpec
 				err  error
 			)
-			if hasAPI {
-				spec, err = app.loadLuaLeafAPISpec(apiPath)
-				if err != nil {
-					return &cliError{exitCode: exitCodeFailure, message: err.Error()}
-				}
+			if definitions && apiPath != "" {
+				spec, err = app.loadLuaDefinitionsAPI(apiPath)
 			} else {
-				registry, registryErr := newCLIRegistry(allowDynamicMemory)
-				if registryErr != nil {
-					return &cliError{exitCode: exitCodeFailure, message: registryErr.Error()}
-				}
-				spec, err = registry.LuaLeafAPIMetadata()
-				if err != nil {
+				spec, err = app.loadLuaAPI(apiPath, allowDynamicMemory)
+			}
+			if err != nil {
+				return &cliError{exitCode: exitCodeFailure, message: err.Error()}
+			}
+			if contract {
+				if err := app.exportLuaContract(spec, manifestPath, treePath); err != nil {
 					return &cliError{exitCode: exitCodeFailure, message: err.Error()}
 				}
+				return nil
 			}
 			if definitions {
 				rendered, renderErr := bt.RenderLuaDefinitions(spec, bt.LuaDefinitionsOptions{
@@ -121,11 +137,57 @@ func (app *cliApp) newDescribeCommand() *cobra.Command {
 	command.Flags().BoolVar(&allowDynamicMemory, "allow-dynamic-memory", false, "report bounded_dynamic memory policy instead of strict")
 	command.Flags().BoolVar(&definitions, "definitions", false, "emit Lua Language Server (---@meta) type definitions for the leaf context surface")
 	command.Flags().StringVar(&namespace, "namespace", bt.DefaultLuaDefinitionsNamespace, "class and alias name prefix for --definitions output")
-	command.Flags().StringVar(&apiPath, "api", "", "path to a published lua-leaf-api.json spec to render with --definitions (use - for stdin)")
+	command.Flags().BoolVar(&profile, "profile", false, "emit a LuaScript profile as JSON")
+	command.Flags().BoolVar(&context, "context", false, "emit a LuaScript document context as JSON for --lua-leaf")
+	command.Flags().Func("api", "published Lua API `file` for --definitions, --profile or --context (use - for stdin)", singleInputPath(&apiPath))
+	command.Flags().Func("lua-leaf", "one Lua leaf manifest `file` for --context (use - for stdin)", singleInputPath(&manifestPath))
+	command.Flags().Func("tree", "tree `file` supplying shared keys for --context (use - for stdin)", singleInputPath(&treePath))
 	return command
 }
 
-func (app *cliApp) loadLuaLeafAPISpec(apiPath string) (bt.LuaLeafAPISpec, error) {
+func (app *cliApp) exportLuaContract(spec bt.LuaLeafAPISpec, manifestPath, treePath string) error {
+	if manifestPath == "" {
+		profile, err := bt.BuildLuaProfile(spec)
+		if err != nil {
+			return err
+		}
+		return writeLuaContract(app.stdout, profile, analysis.ParseProfile)
+	}
+	manifest, err := app.loadLuaManifest(manifestPath)
+	if err != nil {
+		return err
+	}
+	var tree *bt.TreeDocument
+	if treePath != "" {
+		tree, err = app.loadLuaTree(treePath)
+		if err != nil {
+			return err
+		}
+	}
+	context, err := bt.BuildLuaDocumentContext(spec, manifest, tree)
+	if err != nil {
+		return err
+	}
+	return writeLuaContract(app.stdout, context, analysis.ParseDocumentContext)
+}
+
+// The builders validate the Go values. Check the encoded form against LuaScript's
+// separate wire size and nesting limits before committing anything to stdout.
+func writeLuaContract[T any](out io.Writer, contract T, parse func([]byte) (T, error)) error {
+	data, err := json.MarshalIndent(contract, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if _, err := parse(data); err != nil {
+		return err
+	}
+	_, err = out.Write(data)
+	return err
+}
+
+// Keep the legacy LuaLS renderer tolerant of newer API specifications.
+func (app *cliApp) loadLuaDefinitionsAPI(apiPath string) (bt.LuaLeafAPISpec, error) {
 	data, sourceName, err := app.readInputBytes(apiPath)
 	if err != nil {
 		return bt.LuaLeafAPISpec{}, err
