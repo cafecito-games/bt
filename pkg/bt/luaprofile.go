@@ -25,6 +25,17 @@ func (registry *Registry[B, E, P]) LuaProfile() (analysis.Profile, error) {
 // LuaScript profile. The returned function receives Context and Args by
 // position. A document context can add that leaf's fields to Args.
 func BuildLuaProfile(spec LuaLeafAPISpec) (analysis.Profile, error) {
+	profile, err := projectLuaProfile(spec)
+	if err != nil {
+		return analysis.Profile{}, err
+	}
+	if _, err := analysis.ValidateProfile(profile); err != nil {
+		return analysis.Profile{}, fmt.Errorf("bt: Lua profile: %w", err)
+	}
+	return profile, nil
+}
+
+func projectLuaProfile(spec LuaLeafAPISpec) (analysis.Profile, error) {
 	if spec.APIVersion != LuaLeafAPIVersion {
 		return analysis.Profile{}, fmt.Errorf("bt: unsupported api_version %d", spec.APIVersion)
 	}
@@ -96,6 +107,11 @@ func BuildLuaProfile(spec LuaLeafAPISpec) (analysis.Profile, error) {
 	profile := analysis.DefaultProfile()
 	profile.Compile.MaxSourceBytes = spec.Limits.MaxSourceBytes
 	profile.Types = projector.types
+	sets, err := projector.memoryKeySets(spec.MemoryPolicy)
+	if err != nil {
+		return analysis.Profile{}, err
+	}
+	profile.KeySets = sets
 	profile.Chunk = &analysis.Chunk{
 		Returns: analysis.ChunkReturnsFunction,
 		Entry: &analysis.Entry{
@@ -105,9 +121,6 @@ func BuildLuaProfile(spec LuaLeafAPISpec) (analysis.Profile, error) {
 			},
 			Returns: []analysis.Type{analysis.UnionType(results...)},
 		},
-	}
-	if _, err := analysis.ValidateProfile(profile); err != nil {
-		return analysis.Profile{}, fmt.Errorf("bt: Lua profile: %w", err)
 	}
 	return profile, nil
 }
@@ -198,6 +211,9 @@ func (p *luaProfileProjector) function(path string, method luaSurfaceMethod) (an
 		return analysis.Field{}, err
 	}
 	signature.Returns = []analysis.Type{result}
+	if err := p.bindMemory(path, method.name, &signature); err != nil {
+		return analysis.Field{}, err
+	}
 	member := analysis.Field{Type: analysis.FunctionType(signature), Documentation: strings.TrimSpace(help.String())}
 	if method.channel != "" {
 		member.Effects = []string{method.channel}

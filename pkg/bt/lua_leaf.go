@@ -193,90 +193,13 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 	compiledBridge *compiledLuaBridge[B, E],
 	probeVM *luascript.VM,
 ) (*compiledLuaLeaf[B, E], error) {
-	sourceName := descriptor.SourceName
-	if sourceName == "" {
-		sourceName = descriptor.Type
+	declaration, err := resolveLuaLeafDeclaration(
+		descriptor, registry.isNativeNodeType(descriptor.Type), registry.enums, DefaultLuaMaxParams,
+	)
+	if err != nil {
+		return nil, err
 	}
-	if sourceName == "" {
-		sourceName = "<unnamed-lua-leaf>"
-	}
-
-	if descriptor.Type == "" {
-		return nil, &InvalidLuaLeafTypeError{
-			Type:   descriptor.Type,
-			Source: sourceName,
-			Reason: "type must not be empty",
-		}
-	}
-	if registry.isNativeNodeType(descriptor.Type) {
-		return nil, &InvalidLuaLeafTypeError{
-			Type:   descriptor.Type,
-			Source: sourceName,
-			Reason: "collides with reserved native node type",
-		}
-	}
-	if !luaLeafTypeRegex.MatchString(descriptor.Type) {
-		return nil, &InvalidLuaLeafTypeError{
-			Type:   descriptor.Type,
-			Source: sourceName,
-			Reason: fmt.Sprintf("must match %s", LuaLeafTypePattern),
-		}
-	}
-	if descriptor.APIVersion != LuaLeafAPIVersion {
-		return nil, &LuaLeafAPIVersionError{
-			Type:   descriptor.Type,
-			Source: sourceName,
-			Got:    descriptor.APIVersion,
-			Want:   LuaLeafAPIVersion,
-		}
-	}
-	if len(descriptor.Params) > DefaultLuaMaxParams {
-		return nil, &LuaLeafDescriptorError{
-			Type:   descriptor.Type,
-			Source: sourceName,
-			Field:  "params",
-			Reason: fmt.Sprintf("declares %d parameters, maximum allowed is %d", len(descriptor.Params), DefaultLuaMaxParams),
-		}
-	}
-
-	params := make(map[string]paramField, len(descriptor.Params))
-	paramKeys := make([]string, 0, len(descriptor.Params))
-	for _, parameter := range descriptor.Params {
-		if parameter.Name == "" || len(parameter.Name) > luaMaxParamNameLength || !luaParamNameRe.MatchString(parameter.Name) {
-			return nil, &LuaLeafDescriptorError{
-				Type:   descriptor.Type,
-				Source: sourceName,
-				Field:  "params",
-				Reason: fmt.Sprintf("invalid parameter name %q", parameter.Name),
-			}
-		}
-		if _, duplicate := params[parameter.Name]; duplicate {
-			return nil, &LuaLeafDescriptorError{
-				Type:   descriptor.Type,
-				Source: sourceName,
-				Field:  "params",
-				Reason: fmt.Sprintf("duplicate parameter %q", parameter.Name),
-			}
-		}
-		resolvedKind, resolvedEnumRef, resolveErr := registry.resolveLuaParamDescriptor(descriptor.Type, sourceName, parameter)
-		if resolveErr != nil {
-			return nil, resolveErr
-		}
-		paramKeys = append(paramKeys, parameter.Name)
-		params[parameter.Name] = paramField{
-			key:       parameter.Name,
-			fieldName: parameter.Name,
-			kind:      resolvedKind,
-			enumRef:   resolvedEnumRef,
-		}
-	}
-	slices.Sort(paramKeys)
-	for index, key := range paramKeys {
-		field := params[key]
-		field.index = index
-		params[key] = field
-	}
-
+	sourceName, params, paramKeys := declaration.sourceName, declaration.params, declaration.paramKeys
 	stateSchema, err := compileMemorySchema(
 		"lua leaf state_keys",
 		sourceName,
@@ -345,10 +268,112 @@ func (registry *Registry[B, E, P]) compileLuaLeaf(
 	}, nil
 }
 
-func (registry *Registry[B, E, P]) resolveLuaParamDescriptor(
+// luaLeafDeclaration is the validated identity and parameter layout shared
+// by compilation and editor tooling. Resolving it never touches Lua source.
+type luaLeafDeclaration struct {
+	sourceName string
+	params     map[string]paramField
+	paramKeys  []string
+}
+
+func resolveLuaLeafDeclaration[T any](
+	descriptor LuaLeafDescriptor,
+	nativeType bool,
+	enums map[string]T,
+	maxParams int,
+) (*luaLeafDeclaration, error) {
+	sourceName := descriptor.SourceName
+	if sourceName == "" {
+		sourceName = descriptor.Type
+	}
+	if sourceName == "" {
+		sourceName = "<unnamed-lua-leaf>"
+	}
+
+	if descriptor.Type == "" {
+		return nil, &InvalidLuaLeafTypeError{
+			Type:   descriptor.Type,
+			Source: sourceName,
+			Reason: "type must not be empty",
+		}
+	}
+	if nativeType {
+		return nil, &InvalidLuaLeafTypeError{
+			Type:   descriptor.Type,
+			Source: sourceName,
+			Reason: "collides with reserved native node type",
+		}
+	}
+	if !luaLeafTypeRegex.MatchString(descriptor.Type) {
+		return nil, &InvalidLuaLeafTypeError{
+			Type:   descriptor.Type,
+			Source: sourceName,
+			Reason: fmt.Sprintf("must match %s", LuaLeafTypePattern),
+		}
+	}
+	if descriptor.APIVersion != LuaLeafAPIVersion {
+		return nil, &LuaLeafAPIVersionError{
+			Type:   descriptor.Type,
+			Source: sourceName,
+			Got:    descriptor.APIVersion,
+			Want:   LuaLeafAPIVersion,
+		}
+	}
+	if len(descriptor.Params) > maxParams {
+		return nil, &LuaLeafDescriptorError{
+			Type:   descriptor.Type,
+			Source: sourceName,
+			Field:  "params",
+			Reason: fmt.Sprintf("declares %d parameters, maximum allowed is %d", len(descriptor.Params), maxParams),
+		}
+	}
+
+	params := make(map[string]paramField, len(descriptor.Params))
+	paramKeys := make([]string, 0, len(descriptor.Params))
+	for _, parameter := range descriptor.Params {
+		if parameter.Name == "" || len(parameter.Name) > luaMaxParamNameLength || !luaParamNameRe.MatchString(parameter.Name) {
+			return nil, &LuaLeafDescriptorError{
+				Type:   descriptor.Type,
+				Source: sourceName,
+				Field:  "params",
+				Reason: fmt.Sprintf("invalid parameter name %q", parameter.Name),
+			}
+		}
+		if _, duplicate := params[parameter.Name]; duplicate {
+			return nil, &LuaLeafDescriptorError{
+				Type:   descriptor.Type,
+				Source: sourceName,
+				Field:  "params",
+				Reason: fmt.Sprintf("duplicate parameter %q", parameter.Name),
+			}
+		}
+		resolvedKind, resolvedEnumRef, resolveErr := resolveLuaParamDescriptor(descriptor.Type, sourceName, parameter, enums)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		paramKeys = append(paramKeys, parameter.Name)
+		params[parameter.Name] = paramField{
+			key:       parameter.Name,
+			fieldName: parameter.Name,
+			kind:      resolvedKind,
+			enumRef:   resolvedEnumRef,
+		}
+	}
+	slices.Sort(paramKeys)
+	for index, key := range paramKeys {
+		field := params[key]
+		field.index = index
+		params[key] = field
+	}
+
+	return &luaLeafDeclaration{sourceName: sourceName, params: params, paramKeys: paramKeys}, nil
+}
+
+func resolveLuaParamDescriptor[T any](
 	leafType string,
 	sourceName string,
 	parameter LuaLeafParamDescriptor,
+	enums map[string]T,
 ) (ParamKind, string, error) {
 	rejectEnumRef := func() error {
 		if parameter.EnumRef == "" {
@@ -372,21 +397,8 @@ func (registry *Registry[B, E, P]) resolveLuaParamDescriptor(
 		return ParamKindFloat64, "", rejectEnumRef()
 	case LuaLeafParamKindBool:
 		return ParamKindBool, "", rejectEnumRef()
-	case LuaLeafParamKindString:
-		if parameter.EnumRef != "" {
-			if _, known := registry.lookupEnum(parameter.EnumRef); !known {
-				return "", "", &LuaLeafDescriptorError{
-					Type:   leafType,
-					Source: sourceName,
-					Field:  "params." + parameter.Name,
-					Reason: fmt.Sprintf("unknown enum_ref %q (supported enums: %s)", parameter.EnumRef, strings.Join(registry.EnumNames(), ", ")),
-				}
-			}
-			return ParamKindString, parameter.EnumRef, nil
-		}
-		return ParamKindString, "", nil
-	case LuaLeafParamKindEnum:
-		if parameter.EnumRef == "" {
+	case LuaLeafParamKindString, LuaLeafParamKindEnum:
+		if parameter.Kind == LuaLeafParamKindEnum && parameter.EnumRef == "" {
 			return "", "", &LuaLeafDescriptorError{
 				Type:   leafType,
 				Source: sourceName,
@@ -394,12 +406,12 @@ func (registry *Registry[B, E, P]) resolveLuaParamDescriptor(
 				Reason: fmt.Sprintf("parameter kind %q requires non-empty enum_ref", LuaLeafParamKindEnum),
 			}
 		}
-		if _, known := registry.lookupEnum(parameter.EnumRef); !known {
+		if _, known := enums[parameter.EnumRef]; parameter.EnumRef != "" && !known {
 			return "", "", &LuaLeafDescriptorError{
 				Type:   leafType,
 				Source: sourceName,
 				Field:  "params." + parameter.Name,
-				Reason: fmt.Sprintf("unknown enum_ref %q (supported enums: %s)", parameter.EnumRef, strings.Join(registry.EnumNames(), ", ")),
+				Reason: fmt.Sprintf("unknown enum_ref %q (supported enums: %s)", parameter.EnumRef, strings.Join(sortedKeys(enums), ", ")),
 			}
 		}
 		return ParamKindString, parameter.EnumRef, nil
@@ -545,7 +557,10 @@ func DecodeLuaLeafDescriptorFile(fsys fs.FS, dir string, manifestName string) (L
 	return decodeLuaLeafFileSpec(fsys, dir, manifestName, manifestData)
 }
 
-func decodeLuaLeafFileSpec(fsys fs.FS, dir, manifestName string, data []byte) (LuaLeafDescriptor, error) {
+// DecodeLuaLeafManifest strictly decodes one JSON manifest without opening
+// the source file. The descriptor's SourceName is the declared sibling
+// filename. BuildLuaDocumentContext validates its declarations against the API.
+func DecodeLuaLeafManifest(data []byte, manifestName string) (LuaLeafDescriptor, error) {
 	if err := validateDocumentShape(data, manifestName, false); err != nil {
 		return LuaLeafDescriptor{}, err
 	}
@@ -576,23 +591,31 @@ func decodeLuaLeafFileSpec(fsys fs.FS, dir, manifestName string, data []byte) (L
 			Reason: fmt.Sprintf("invalid source_file %q; must be a plain filename in the lua directory", spec.SourceFile),
 		}
 	}
-	sourceBytes, err := fs.ReadFile(fsys, joinFSPath(dir, spec.SourceFile))
-	if err != nil {
-		return LuaLeafDescriptor{}, &LuaLeafDescriptorError{
-			Type:   spec.Type,
-			Source: manifestName,
-			Field:  "source_file",
-			Reason: fmt.Sprintf("reading %s: %v", spec.SourceFile, err),
-		}
-	}
 	return LuaLeafDescriptor{
 		Type:       spec.Type,
 		APIVersion: spec.APIVersion,
 		Params:     spec.Params,
 		StateKeys:  spec.StateKeys,
-		Source:     sourceBytes,
 		SourceName: spec.SourceFile,
 	}, nil
+}
+
+func decodeLuaLeafFileSpec(fsys fs.FS, dir, manifestName string, data []byte) (LuaLeafDescriptor, error) {
+	descriptor, err := DecodeLuaLeafManifest(data, manifestName)
+	if err != nil {
+		return LuaLeafDescriptor{}, err
+	}
+	sourceBytes, err := fs.ReadFile(fsys, joinFSPath(dir, descriptor.SourceName))
+	if err != nil {
+		return LuaLeafDescriptor{}, &LuaLeafDescriptorError{
+			Type:   descriptor.Type,
+			Source: manifestName,
+			Field:  "source_file",
+			Reason: fmt.Sprintf("reading %s: %v", descriptor.SourceName, err),
+		}
+	}
+	descriptor.Source = sourceBytes
+	return descriptor, nil
 }
 
 func joinFSPath(dir, name string) string {
