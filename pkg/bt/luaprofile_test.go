@@ -193,3 +193,58 @@ func TestLuaProfileRejectsInvalidDeclarations(t *testing.T) {
 		})
 	}
 }
+
+func TestLuaProfileListsAndSharedClasses(t *testing.T) {
+	spec, err := profileRegistry(t).LuaLeafAPIMetadata()
+	require.NoError(t, err)
+	spec.ContextFields = append(spec.ContextFields,
+		bt.LuaFieldDoc{Name: "slots", Type: "list<int32>"},
+		bt.LuaFieldDoc{Name: "targets", Type: "list<table>", Class: "Candidate", Fields: candidateFieldDocs()},
+	)
+	spec.Queries = append(spec.Queries,
+		bt.LuaFunctionDoc{Name: "scores", Returns: "list<float64>"},
+		bt.LuaFunctionDoc{Name: "closest", Returns: "table|nil", ReturnClass: "Candidate", ReturnFields: candidateFieldDocs()},
+	)
+	profile, err := bt.BuildLuaProfile(spec)
+	require.NoError(t, err)
+	fields := profile.Types["Context"].Fields
+	assert.NotContains(t, fields, "emit")
+	assert.Equal(t, analysis.ListType(analysis.NamedType("integer")), fields["slots"].Type)
+	assert.Equal(t, analysis.ListType(analysis.NamedType("number")), fields["scores"].Type.Function.Returns[0])
+	assert.Equal(t, analysis.ListType(analysis.NamedType("Candidate")), fields["targets"].Type)
+	assert.Equal(t, analysis.OptionalType(analysis.NamedType("Candidate")), fields["closest"].Type.Function.Returns[0])
+	assert.Equal(t, analysis.OptionalType(analysis.NamedType("Step")), profile.Types["Candidate"].Fields["step"].Type)
+
+	spec.Queries[len(spec.Queries)-1].ReturnFields[0].Type = "int32"
+	profile, err = bt.BuildLuaProfile(spec)
+	require.ErrorContains(t, err, "closest.result")
+	assert.Zero(t, profile)
+}
+
+func TestLuaProfileMemoryCodecTypes(t *testing.T) {
+	for _, tc := range []struct {
+		codec bt.MemoryTypeCodec[ecsBlackboard, *ecsEnv]
+		want  analysis.Type
+	}{
+		{entityRefCodec{}, analysis.DynamicType()},
+		{namedRefCodec{}, analysis.NamedType("string")},
+	} {
+		bridge := bt.MustNewLuaBridge[ecsBlackboard, *ecsEnv]()
+		require.NoError(t, bridge.RegisterMemoryType(tc.codec))
+		bridge.Field("target", bt.LuaFieldDoc{Type: "entity_ref"}, luascript.Nil(),
+			func(*bt.LuaSession[ecsBlackboard, *ecsEnv]) luascript.Value { panic("field invoked") })
+		registry := bt.NewRegistry[ecsBlackboard, *ecsEnv, bt.Empty]().SetLuaBridge(bridge)
+		profile, err := registry.LuaProfile()
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, profile.Types["Context"].Fields["target"].Type)
+		wire, err := json.Marshal(profile)
+		require.NoError(t, err)
+		assert.NotContains(t, string(wire), "entity_ref")
+		spec, err := registry.LuaLeafAPIMetadata()
+		require.NoError(t, err)
+		spec.MemoryValueTypes[len(spec.MemoryValueTypes)-1].LuaType = "strng"
+		profile, err = bt.BuildLuaProfile(spec)
+		require.ErrorContains(t, err, "memory_value_types.entity_ref.lua_type")
+		assert.Zero(t, profile)
+	}
+}

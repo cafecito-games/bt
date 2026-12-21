@@ -56,6 +56,19 @@ func BuildLuaProfile(spec LuaLeafAPISpec) (analysis.Profile, error) {
 			path = prefix
 		}
 	}
+	for _, doc := range spec.MemoryValueTypes {
+		name := string(doc.Type)
+		if _, duplicate := projector.aliases[name]; duplicate {
+			return analysis.Profile{}, fmt.Errorf("bt: duplicate memory_value_types.%s", name)
+		}
+		t, err := luaProfileMemoryType(doc)
+		if err != nil {
+			return analysis.Profile{}, err
+		}
+		projector.aliases[name] = t
+	}
+	// As in LuaDefinitions, enum names take precedence on the host surface.
+	// A memory codec may use the same wire name, as in the swarm example.
 	for _, enum := range spec.ParameterEnums {
 		name := luaClassName(enum.Name)
 		_, scalar := luaProfileScalar(enum.Name)
@@ -205,9 +218,18 @@ func (p *luaProfileProjector) value(path, raw string, nullable bool, class strin
 			nullable = true
 			continue
 		}
-		t, known := luaProfileScalar(part)
+		element, list := strings.CutPrefix(part, "list<")
+		if list {
+			var closed bool
+			element, closed = strings.CutSuffix(element, ">")
+			if !closed {
+				return analysis.Type{}, fmt.Errorf("bt: %s has malformed list type %q", path, part)
+			}
+			element = strings.TrimSpace(element)
+		}
+		t, known := luaProfileScalar(element)
 		switch {
-		case structured && part == "table":
+		case structured && element == "table":
 			var err error
 			t, err = p.record(path, class, fields)
 			if err != nil {
@@ -215,11 +237,19 @@ func (p *luaProfileProjector) value(path, raw string, nullable bool, class strin
 			}
 		case structured:
 			return analysis.Type{}, fmt.Errorf("bt: %s cannot declare fields or methods on %q", path, part)
+		case element == "table" || element == "any":
+			// A table without a declared shape is open (for example ctx.env).
+			// A bare any also accepts explicit nil, as in ctx.emit(name, nil).
+			t = analysis.DynamicType()
+			nullable = nullable || (element == "any" && !list)
 		case !known:
-			t, known = p.aliases[part]
+			t, known = p.aliases[element]
 			if !known {
-				return analysis.Type{}, fmt.Errorf("bt: %s has unresolved Lua type %q", path, part)
+				return analysis.Type{}, fmt.Errorf("bt: %s has unresolved Lua type %q", path, element)
 			}
+		}
+		if list {
+			t = analysis.ListType(t)
 		}
 		if key := t.String(); !seen[key] {
 			seen[key] = true
@@ -269,4 +299,28 @@ func luaProfileScalar(name string) (analysis.Type, bool) {
 		return analysis.NamedType(name), true
 	}
 	return analysis.Type{}, false
+}
+
+// luaProfileMemoryType resolves a wire name to its non-nil Lua representation
+// for both the host profile and a document's typed memory keys.
+func luaProfileMemoryType(doc MemoryValueTypeDoc) (analysis.Type, error) {
+	name := string(doc.Type)
+	scalar, known := luaProfileScalar(name)
+	if doc.Type.IsBuiltin() {
+		if doc.LuaType != "" {
+			return analysis.Type{}, fmt.Errorf("bt: memory_value_types.%s.lua_type cannot override a built-in type", name)
+		}
+		return scalar, nil
+	}
+	if known || name == "" || name == "any" || name == "table" || strings.ContainsAny(name, "|<>") {
+		return analysis.Type{}, fmt.Errorf("bt: invalid memory_value_types name %q", name)
+	}
+	switch doc.LuaType {
+	case "", "any", "table":
+		return analysis.DynamicType(), nil
+	}
+	if t, ok := luaProfileScalar(doc.LuaType); ok && t.Name != analysis.TypeNil {
+		return t, nil
+	}
+	return analysis.Type{}, fmt.Errorf("bt: memory_value_types.%s.lua_type has unresolved Lua type %q", name, doc.LuaType)
 }
