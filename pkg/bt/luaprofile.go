@@ -45,6 +45,14 @@ func projectLuaProfile(spec LuaLeafAPISpec) (analysis.Profile, error) {
 	if spec.Limits.MaxSourceBytes <= 0 {
 		return analysis.Profile{}, fmt.Errorf("bt: limits.max_source_bytes must be positive")
 	}
+	// These declarations are always present on a published bt registry.
+	// Accepting a truncated API would silently produce a different host.
+	if len(spec.ContextFields) == 0 {
+		return analysis.Profile{}, fmt.Errorf("bt: missing context_fields")
+	}
+	if len(spec.MemoryValueTypes) == 0 {
+		return analysis.Profile{}, fmt.Errorf("bt: missing memory_value_types")
+	}
 	projector := luaProfileProjector{
 		aliases: make(map[string]analysis.Type),
 		classes: map[string]luaProfileRecord{"Args": {path: "Args"}},

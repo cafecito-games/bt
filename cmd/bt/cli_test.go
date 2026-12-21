@@ -499,6 +499,7 @@ func TestCLIDescribeLuaContractFailures(t *testing.T) {
 		{"duplicate field", `{"api_version":99,"api_version":1}`, "more than once", nil},
 		{"wrong case", `{"API_VERSION":1}`, "non-canonical", nil},
 		{"unsupported version", `{"api_version":99}`, "99", nil},
+		{"incomplete API", `{"api_version":1,"tree_schema_version":1,"memory_policy":"strict","limits":{"max_source_bytes":1024}}`, "context_fields", nil},
 		{"trailing document", `{} {}`, "trailing", nil},
 		{"bad Unicode", `{"memory_policy":"\uD800"}`, "surrogate", nil},
 		{"oversize", strings.Repeat(" ", maxLuaDeclarationBytes+1), "exceeds", nil},
