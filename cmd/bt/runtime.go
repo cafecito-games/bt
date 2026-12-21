@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cafecito-games/luascript/pkg/analysis"
 	"github.com/cafecito-games/luascript/pkg/luascript"
 
 	"github.com/cafecito-games/bt/pkg/bt"
@@ -25,6 +26,15 @@ type diagnostic struct {
 	Source  string `json:"source,omitempty"`
 	Path    string `json:"path,omitempty"`
 	Message string `json:"message"`
+
+	// Only the opt-in Lua analysis pass fills these fields. Source continues
+	// to name the input file, and Analyzer names the upstream provider.
+	Analyzer string                      `json:"analyzer,omitempty"`
+	LeafType string                      `json:"leaf_type,omitempty"`
+	Tree     string                      `json:"tree,omitempty"`
+	Severity analysis.DiagnosticSeverity `json:"severity,omitempty"`
+	Range    *analysis.Range             `json:"range,omitempty"`
+	Data     any                         `json:"data,omitempty"`
 }
 
 type cliEnv struct {
