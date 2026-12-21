@@ -160,6 +160,11 @@ func TestLuaProfileRejectsInvalidDeclarations(t *testing.T) {
 		{"tree_schema_version", func(s *bt.LuaLeafAPISpec) { s.TreeSchemaVersion++ }},
 		{"max_source_bytes", func(s *bt.LuaLeafAPISpec) { s.Limits.MaxSourceBytes = -1 }},
 		{"missing", func(s *bt.LuaLeafAPISpec) { s.Actions = []bt.LuaActionDoc{{Name: "missing.run", Returns: "bool"}} }},
+		{"scan.result", func(s *bt.LuaLeafAPISpec) {
+			s.Queries = append(s.Queries,
+				bt.LuaFunctionDoc{Name: "scan", Returns: "table", ReturnFields: candidateFieldDocs()},
+				bt.LuaFunctionDoc{Name: "scan.result.hidden", Returns: "bool"})
+		}},
 		{"state.get", func(s *bt.LuaLeafAPISpec) { s.Actions = []bt.LuaActionDoc{{Name: "state.get", Returns: "bool"}} }},
 		{"tick", func(s *bt.LuaLeafAPISpec) {
 			s.ContextFields = append(s.ContextFields, bt.LuaFieldDoc{Name: "tick", Type: "integer"})

@@ -42,6 +42,20 @@ func BuildLuaProfile(spec LuaLeafAPISpec) (analysis.Profile, error) {
 	if err := projector.collectMethods(spec); err != nil {
 		return analysis.Profile{}, err
 	}
+	// Parameter and result records have synthetic paths for naming and
+	// diagnostics. A dotted API name cannot reach them through a function.
+	for _, parent := range sortedKeys(projector.byParent) {
+		if strings.Count(parent, ".") >= analysis.MaxNestingDepth {
+			return analysis.Profile{}, fmt.Errorf("bt: Lua method parent %q exceeds maximum nesting depth", parent)
+		}
+		for path := parent; path != ""; {
+			prefix, _, name := cutLast(path, ".")
+			if projector.names[prefix][name] {
+				return analysis.Profile{}, fmt.Errorf("bt: unreachable Lua method parent %q through function %q", parent, path)
+			}
+			path = prefix
+		}
+	}
 	for _, enum := range spec.ParameterEnums {
 		name := luaClassName(enum.Name)
 		_, scalar := luaProfileScalar(enum.Name)
