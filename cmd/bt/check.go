@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 
+	"github.com/cafecito-games/luascript/pkg/analysis"
 	"github.com/spf13/cobra"
 
 	"github.com/cafecito-games/bt/pkg/bt"
@@ -38,6 +39,7 @@ func (app *cliApp) newCheckCommand() *cobra.Command {
 	var maxNodes int
 	var maxDepth int
 	var allowDynamicMemory bool
+	var analyzeLua bool
 
 	command := &cobra.Command{
 		Use:   "check [tree.json | - ...]",
@@ -97,7 +99,8 @@ func (app *cliApp) newCheckCommand() *cobra.Command {
 					SharedBlackboardKeys: sharedKeys,
 				})
 			}
-			for _, leaf := range treeSet.LuaLeafDescriptors() {
+			leaves := treeSet.LuaLeafDescriptors()
+			for _, leaf := range leaves {
 				report.LuaLeaves = append(report.LuaLeaves, checkedLuaLeafSummary{
 					Type:      leaf.Type,
 					Source:    leaf.SourceName,
@@ -106,14 +109,39 @@ func (app *cliApp) newCheckCommand() *cobra.Command {
 				})
 			}
 
-			if app.jsonOutput {
-				return app.writeJSON(report)
+			if analyzeLua {
+				profile, err := registry.LuaProfile()
+				if err != nil {
+					return app.reportCheckFailure(err)
+				}
+				validated, err := analysis.ValidateProfile(profile)
+				if err != nil {
+					return app.reportCheckFailure(err)
+				}
+				for _, leaf := range leaves {
+					report.analyzeLeaf(treeSet, validated, leaf)
+				}
 			}
-			_, _ = fmt.Fprintf(app.stdout, "ok: %d tree(s), %d lua leaf(s) validated\n", len(report.Trees), len(report.LuaLeaves))
+			if app.jsonOutput {
+				if err := app.writeJSON(report); err != nil {
+					return err
+				}
+			} else {
+				for _, finding := range report.Diagnostics {
+					app.writeLuaFinding(finding)
+				}
+			}
+			if !report.OK {
+				return &cliError{exitCode: exitCodeFailure, reported: true}
+			}
+			if !app.jsonOutput {
+				_, _ = fmt.Fprintf(app.stdout, "ok: %d tree(s), %d lua leaf(s) validated\n", len(report.Trees), len(report.LuaLeaves))
+			}
 			return nil
 		},
 	}
 
+	command.Flags().BoolVar(&analyzeLua, "analyze-lua", false, "analyze Lua source against the CLI host API and each applicable tree after validation")
 	command.Flags().StringVar(&luaDir, "lua-dir", "", "directory containing Lua leaf JSON manifests and .lua sources")
 	command.Flags().StringArrayVar(&luaLeafFiles, "lua-leaf", nil, "path to a standalone Lua leaf JSON manifest (repeatable)")
 	command.Flags().IntVar(&maxNodes, "max-nodes", 0, "maximum allowed nodes per tree (0 disables limit)")
@@ -133,4 +161,49 @@ func (app *cliApp) reportCheckFailure(err error) error {
 		_, _ = fmt.Fprintln(app.stderr, diag.Message)
 	}
 	return &cliError{exitCode: exitCodeFailure, message: diag.Message, reported: true}
+}
+
+// analyzeLeaf runs once per distinct tree using a leaf, or once with no tree
+// for standalone leaves. Both descriptors and tree names arrive in sorted order.
+func (report *checkReport) analyzeLeaf(set *bt.TreeSet[bt.Empty, *cliEnv, bt.Empty], profile *analysis.ValidatedProfile, leaf bt.LuaLeafDescriptor) {
+	trees := set.LuaLeafTrees(leaf.Type)
+	if len(trees) == 0 {
+		trees = []string{""}
+	}
+	for _, tree := range trees {
+		document, err := set.LuaDocumentContext(leaf.Type, tree)
+		var result bt.LuaAnalysis
+		if err == nil {
+			result, err = bt.AnalyzeLua(profile, document, leaf.Source, analysis.DiagnoseOptions{})
+		}
+		if err != nil {
+			report.OK = false
+			report.Diagnostics = append(report.Diagnostics, diagnostic{
+				Code: "lua_analysis", Source: leaf.SourceName, LeafType: leaf.Type, Tree: tree,
+				Severity: analysis.SeverityError, Message: err.Error(),
+			})
+			continue
+		}
+		report.OK = report.OK && result.OK
+		for _, finding := range result.Diagnostics {
+			report.Diagnostics = append(report.Diagnostics, diagnostic{
+				Code: string(finding.Code), Source: leaf.SourceName, LeafType: leaf.Type, Tree: tree,
+				Analyzer: finding.Source, Severity: finding.Severity, Range: &finding.Range,
+				Message: finding.Message, Data: finding.Data,
+			})
+		}
+	}
+}
+
+func (app *cliApp) writeLuaFinding(finding diagnostic) {
+	location := finding.Source
+	if finding.Range != nil {
+		start := finding.Range.Start
+		location = fmt.Sprintf("%s:%d:%d", location, start.Line+1, start.Character+1)
+	}
+	selection := "standalone"
+	if finding.Tree != "" {
+		selection = "tree " + finding.Tree
+	}
+	_, _ = fmt.Fprintf(app.stderr, "%s: %s [%s] %s (%s, %s)\n", location, finding.Severity, finding.Code, finding.Message, finding.LeafType, selection)
 }
