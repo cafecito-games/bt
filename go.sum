@@ -1,5 +1,5 @@
-github.com/cafecito-games/luascript v0.9.0 h1:pL33NkcKqscNC3UhDQDvQT1jo61F3kgMmxQ70zPqvmo=
-github.com/cafecito-games/luascript v0.9.0/go.mod h1:Q/nddT3cmBHecHydRxVpyp5jhlIXTogIYa9sLdDRB54=
+github.com/cafecito-games/luascript v0.9.1 h1:QyMTp7aO48x7dVWwrnE12l75fxUqp6jkTB162eU3MI0=
+github.com/cafecito-games/luascript v0.9.1/go.mod h1:Q/nddT3cmBHecHydRxVpyp5jhlIXTogIYa9sLdDRB54=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
