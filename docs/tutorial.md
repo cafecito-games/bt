@@ -1,47 +1,83 @@
 # Adopting the Lua authoring workflow
 
-This tutorial takes a Go host from "designers can't touch the AI" to "designers
-write Lua leaves with autocomplete, hover docs, and errors in their editor" —
-without the host hand-maintaining a line of binding or documentation code.
+Start with two leaves in [sentry](../examples/sentry). Then follow the
+[codegen example](../examples/codegen) to give LuaScript the same fields,
+queries, actions, and enums that a Go host exposes at runtime. The same
+workflow works with a hand-written bridge.
 
-Everything here is a tour of [`examples/codegen`](../examples/codegen). Every
-command works against a fresh checkout; run them as you read.
+## Try it from a fresh checkout
 
-## What you end up with
-
-Three generated artifacts, all derived from ordinary Go, all guarded in CI:
-
-| Artifact | Generated from | Who reads it |
-|---|---|---|
-| `surface_gen.go` | your Go types and doc comments | the engine, at registry build |
-| `tools/lua/bt.d.lua` | your registry | the designer's editor |
-| `.luarc.json` | `luascript describe --luarc` | the designer's editor |
-
-And one rule that makes the whole thing hold: **a doc comment on a Go field is
-the hover text a designer sees.** There is no second place to update.
-
-## Before you start
+From the repository root, use Go 1.26+ to build `bt` and the matching
+LuaScript CLI into a temporary directory. The headless queries and optional
+LuaLS setup below use the separate `luascript` executable. `bt` embeds
+both the analyzer and the language server. LuaScript v0.9.1 adds the
+per-document context support used by `bt lsp`.
 
 ```sh
-brew install cafecito-games/tap/bt
-brew install cafecito-games/tap/luascript
-brew install lua-language-server
+work=$(mktemp -d)
+go build -o "$work/bt" ./cmd/bt
+go build -o "$work/luascript" github.com/cafecito-games/luascript/cmd/luascript
+"$work/bt" check --analyze-lua --json --lua-dir examples/sentry/lua examples/sentry/sentry.json
 ```
 
-Plus Go 1.26+ for the generator, which reads your package's source.
+Keep `work` set for the rest of the tutorial. To inspect what the analyzer
+sees, export the CLI host's **profile** and a **document context** for one
+leaf. These commands read declarations, so they also work while the Lua
+source is incomplete or missing.
 
-> **Version note.** `bt codegen` and `bt describe --definitions` landed after
-> v0.1.0. Check with `bt --help`; if your release predates them, run the CLI
-> from a checkout with `go run ./cmd/bt` until the next release. Everything
-> else in this tutorial works on v0.1.0.
+```sh
+"$work/bt" describe --profile > "$work/profile.json"
+"$work/bt" describe --context --lua-leaf examples/sentry/lua/raise-alert.json \
+  --tree examples/sentry/sentry.json > "$work/alert.json"
+"$work/luascript" diagnose --json --profile "$work/profile.json" \
+  --context "$work/alert.json" examples/sentry/lua/raise-alert.lua
+```
 
-Commands below are written as `go run ./cmd/bt` so you can follow along inside
-this repository. In your own project, substitute the installed `bt`.
+Expect an empty diagnostics list. Now introduce a typo in memory. The
+`unknown-member` diagnostic highlights `staet` and suggests `state`.
+
+```sh
+sed 's/ctx\.env/ctx.staet/' examples/sentry/lua/raise-alert.lua |
+  "$work/luascript" diagnose --json --profile "$work/profile.json" --context "$work/alert.json" -
+```
+
+The profile gives the returned function a `Context` and an `Args` parameter
+by position. Its first result must be `"running"`, `"success"`, or
+`"failure"`. The context fills in the declarations that vary by leaf and tree.
+
+| In sentry | Where it comes from | Where it works |
+|---|---|---|
+| `args.threshold` | `raise-alert.json` declares an `int32` parameter | Only `lua:raise-alert` |
+| `ctx.state.get("steps")` | `patrol.json` declares a private integer key | Each `lua:patrol` instance has its own value |
+| `ctx.blackboard.custom.set("alert_level", 2)` | `sentry.json` declares a shared integer key | Both leaves in this tree |
+| `ctx.emit("alert", { tick = ctx.tick })` | The CLI host registers an event sink | Both leaves, with or without a payload |
+
+For an immediate editor check, launch the following stdio server from the
+repository root through your editor's Lua language client. In `raise-alert.lua`, request
+completion after `args.`. In `patrol.lua`, request completion between the
+quotes in `ctx.state.get("")`. [Step 5](#step-5--set-up-the-editor-workspace) covers selection
+and refresh for larger workspaces.
+
+```sh
+"$work/bt" lsp --lua-dir examples/sentry/lua --tree examples/sentry/sentry.json
+```
+
+## What you generate for your own host
+
+| Artifact | Source | Consumer |
+|---|---|---|
+| `surface_gen.go` | Go types, methods, and doc comments | The game's registry |
+| Host API JSON | `registry.LuaLeafAPIMetadata()` | `bt describe --api` and `bt lsp --api` |
+| LuaScript profile and contexts | Registry, leaf descriptors, and selected trees | Headless queries and Go tests |
+
+The JSON files are useful when crossing a process boundary. In Go, the
+[analysis API](#step-7--test-the-leaf) accepts these declarations directly.
+Existing LuaLS projects can [keep their generated definitions](#keeping-luals-during-migration).
 
 ## Step 1 — Declare the surface as plain Go
 
-A *group* is a struct embedding one of three markers. Its exported methods are
-the surface; nothing else is exposed.
+A *group* embeds one of the markers below. Its exported methods define the
+surface.
 
 ```go
 // Queries are charged, read-only host functions on ctx.
@@ -69,7 +105,7 @@ func (q *Queries) IsBoosted(stat Stat) bool { return q.world.Boosted[stat] }
 Field groups take no parameters — a field is read without a call. Put anything
 with arguments in a query or action group.
 
-### Actions stage; they do not mutate
+### Staging actions
 
 An action must not touch the host environment directly. bt discards staged
 intents when a leaf returns failure and rolls them back when it faults, so a
@@ -122,13 +158,13 @@ if matched {
 handle is what lets the group hold nothing, which is what keeps the deferred
 path the only route to a mutation.
 
-Because the handle names the environment, registration for that group is
-generic only over the blackboard: `RegisterActions[B any](bridge
-*bt.LuaBridge[B, *World], ...)`.
+The handle fixes this group's environment type to `*World`. The example's
+`RallySquad` action also takes a `bt.BlackboardWriter[Squad]`, so the
+generated `RegisterActions` expects a `*bt.LuaBridge[Squad, *World]`.
 
 ### Generated handles
 
-`bt.Intents` is one of three handles the generator supplies. None appears in
+`bt.Intents` is one of the handles the generator supplies. None appears in
 the Lua signature, and all must come before the parameters a leaf passes:
 
 | Handle | For | Available on |
@@ -293,11 +329,9 @@ names differ:
 type LuaSummonerTarget struct { ... }
 ```
 
-The Go type stays `LuaSummonerTarget`, so it still reads in Go as the
-sandbox-facing struct, while designers get `BT.SummonerTarget` instead of
-`BT.LuaSummonerTarget` inside a namespace that already says `BT`. The directive
-moves only the editor-facing name: generated Go identifiers stay derived from
-the Go type.
+The LuaScript profile calls this record `SummonerTarget`. LuaLS definitions
+add the namespace, giving `BT.SummonerTarget` by default. Generated Go
+identifiers stay derived from `LuaSummonerTarget`.
 
 It fails closed. A class that is not a plain identifier, two records claiming
 one class, a class that collides with a parameter enum's alias, and the
@@ -323,10 +357,8 @@ Several actions may share a channel; the spec lists them under one entry, in
 deterministic order. Omitting the directive declares no channel, which is what
 every action did before the directive existed.
 
-The channel declares the grouping, not a rule: `bt` publishes which actions
-stage onto a channel and enforces nothing about how many of them may accept in
-one leaf invocation. A host that wants one movement action per invocation
-enforces that in its own action bodies.
+LuaScript sees the channel as effect metadata. A host that wants one
+movement action per invocation enforces that in its own action bodies.
 
 It fails closed. A channel name that is not `lower_snake_case`, the directive on
 anything that does not stage -- a query, a field, a blackboard member, a type --
@@ -349,8 +381,8 @@ out of the description:
 func (a *Actions) Boost(stage bt.Intents[*World], stat Stat) bool
 ```
 
-This reaches `bt describe --json`, which is what agents and other tooling read.
-It does not reach the editor: LuaLS has nowhere to hang a parameter
+The published API includes this parameter description. LuaScript shows it
+with the function's documentation. LuaLS has no separate parameter
 description on a `fun(...)` field type.
 
 ### Table parameters: the two kinds of record
@@ -456,10 +488,6 @@ parameter must come last, since a Lua call omits arguments only from the end.
 go run ./cmd/bt codegen ./examples/codegen --out surface_gen.go
 ```
 
-```
-ok: wrote examples/codegen/surface_gen.go (3 group(s), 5 member(s), 1 record(s), 1 enum(s))
-```
-
 In your own project that is just:
 
 ```sh
@@ -482,25 +510,24 @@ for one leaf invocation. That is where per-tick host state enters, and it is
 why groups never become globals.
 
 ```go
-func NewBridge() *bt.LuaBridge[bt.Empty, *World] {
-    bridge := bt.MustNewLuaBridge[bt.Empty, *World]()
+func NewBridge() *bt.LuaBridge[Squad, *World] {
+    bridge := bt.MustNewLuaBridge[Squad, *World]()
     RegisterFields(bridge, NewFields)
     RegisterQueries(bridge, NewQueries)
     RegisterActions(bridge, NewActions)
+    RegisterSquadFields(bridge, NewSquadFields)
+    RegisterSquadMethods(bridge, NewSquadMethods)
     return bridge
-}
-
-func NewQueries(session *bt.LuaSession[bt.Empty, *World]) *Queries {
-    return &Queries{world: session.Env()}
 }
 ```
 
-Keep the registry construction in one function. The engine, the generated
-editor types, and your tests should all describe the same surface:
+Use the same [registry constructor](../examples/codegen/registry.go) for
+gameplay, editor tooling, and tests. Registering the generated enums here
+makes their literals available to every consumer.
 
 ```go
-func NewRegistry() (*bt.Registry[bt.Empty, *World, bt.Empty], error) {
-    registry := bt.NewRegistry[bt.Empty, *World, bt.Empty]().SetLuaBridge(NewBridge())
+func NewRegistry() (*bt.Registry[Squad, *World, bt.Empty], error) {
+    registry := bt.NewRegistry[Squad, *World, bt.Empty]().SetLuaBridge(NewBridge())
     if err := RegisterSurfaceEnums(registry); err != nil {
         return nil, err
     }
@@ -508,188 +535,259 @@ func NewRegistry() (*bt.Registry[bt.Empty, *World, bt.Empty], error) {
 }
 ```
 
-## Step 4 — Generate the editor types
+## Step 4 — Publish the game API
 
-**This is the step most people get wrong.** `bt describe --definitions`
-describes the *CLI's* surface — one field and one action. It knows nothing
-about your host, and it cannot: `bt` is a compiled binary and your types live
-in your package.
+The built-in CLI knows `ctx.env` and `ctx.emit`. Your game might expose
+`ctx.observe()`, `ctx.visible()`, and `ctx.flee()`. Publish the raw
+`LuaLeafAPISpec` from your game's registry so `bt` can read those
+declarations without linking the game or loading its code. The JSON report
+from `bt describe --json` wraps its own spec inside an `api` field.
 
-Only your registry knows the whole surface — the generated groups, anything
-still registered by hand, your blackboard struct, and the built-in memory
-scopes. So the definitions are rendered by your code, in three lines:
-
-```go
-registry, err := NewRegistry()
-definitions, err := registry.LuaDefinitions(bt.LuaDefinitionsOptions{
-    Header: []string{"Generated by `go generate ./examples/codegen`. Do not edit."},
-})
-```
-
-You do not need a program for this. Put it in the test that already guards the
-file, behind an update flag — the same `-update-golden` convention `pkg/bt`
-uses:
-
-```go
-func TestCommittedDefinitionsAreCurrent(t *testing.T) {
-	rendered, err := renderDefinitions()
-	require.NoError(t, err)
-
-	if *updateGolden {
-		require.NoError(t, os.WriteFile(definitionsPath, rendered, 0o600))
-		return
-	}
-
-	committed, err := os.ReadFile(definitionsPath)
-	require.NoError(t, err)
-	assert.Equal(t, string(committed), string(rendered),
-		"tools/lua/bt.d.lua is stale; regenerate it with `go generate ./examples/codegen`")
-}
-```
-
-One file both writes the definitions and fails CI when they drift. Wire it to
-the same generate line as the bridge:
-
-```go
-//go:generate go run ../../cmd/bt codegen . --out surface_gen.go
-//go:generate go test . -run TestCommittedDefinitionsAreCurrent -update-golden
-```
-
-Now one command rebuilds both artifacts:
+Try this small exporter from the repository root. It uses the same
+`codegen.NewRegistry` as the example's runtime tests.
 
 ```sh
-go generate ./examples/codegen
+cat > "$work/export.go" <<'GO'
+package main
+
+import (
+    "encoding/json"
+    "log"
+    "os"
+
+    "github.com/cafecito-games/bt/examples/codegen"
+)
+
+func main() {
+    registry, err := codegen.NewRegistry()
+    if err != nil {
+        log.Fatal(err)
+    }
+    spec, err := registry.LuaLeafAPIMetadata()
+    if err != nil {
+        log.Fatal(err)
+    }
+    if err := json.NewEncoder(os.Stdout).Encode(spec); err != nil {
+        log.Fatal(err)
+    }
+}
+GO
+go run "$work/export.go" > "$work/game-api.json"
+"$work/bt" describe --profile --api "$work/game-api.json" > "$work/game-profile.json"
 ```
 
-Your Go doc comment has arrived where a designer will read it:
+The example embeds its leaves in Go. To try the file-based workflow, copy
+one into the temporary directory and declare it in a sibling manifest.
 
-```lua
----@field observe fun(): BT.Observed | nil # Observe returns a snapshot of the current target, or nil when nothing is tracked or the target is no longer visible.
+```sh
+cp examples/codegen/lua/guard.lua "$work/guard.lua"
+cat > "$work/guard.json" <<'JSON'
+{"type":"lua:guard","api_version":1,"source_file":"guard.lua"}
+JSON
+"$work/bt" describe --context --api - --lua-leaf "$work/guard.json" \
+  < "$work/game-api.json" > "$work/guard-context.json"
+"$work/luascript" diagnose --json --profile "$work/game-profile.json" \
+  --context "$work/guard-context.json" "$work/guard.lua"
 ```
 
-Pass `Namespace` to prefix the classes with something of your own — `WorldBT`
-gives `WorldBT.Context`.
+`--profile` and `--context` produce separate JSON documents. Each accepts
+`--api`, and `--context` requires exactly one `--lua-leaf` manifest. Add
+`--tree` for shared memory. Its document must reference the selected leaf
+type. Only one input may read stdin using `-`. The exports reject malformed
+or unsupported declarations and report errors on stderr.
 
 ## Step 5 — Set up the editor workspace
 
-Your definitions cover the host surface. The *sandbox* surface — which Lua 5.5
-builtins actually exist — comes from luascript:
+Launch `bt lsp` as a stdio language server for the Lua files you author.
+For the game example, give the editor the absolute paths corresponding to
+the shell variables in this command and open the copy of `guard.lua`.
 
 ```sh
-luascript describe --luarc          # which builtins to disable
-luascript describe --definitions    # stdlib type definitions
+"$work/bt" lsp --api "$work/game-api.json" --lua-leaf "$work/guard.json"
 ```
 
-Put a `.luarc.json` beside your leaves, merging the builtin map with a library
-path pointing at your definitions:
+For a directory like `examples/sentry/lua`, `--lua-dir` reads the JSON
+manifests directly under that directory. Use repeated `--lua-leaf` flags
+to select specific manifests when the directory contains other JSON files.
+The server reserves stdin and stdout for the protocol. Pass file paths for
+all declarations and omit `--json`. Each declaration can use up to 1 MiB
+and 128 levels of JSON nesting. A server accepts up to 256 manifests
+and 256 trees. A workspace accepts up to 256 manifests
+and 256 trees. The server and the two contract exports limit each input
+declaration to 1 MiB and 128 levels of JSON nesting.
 
-```json
-{
-  "runtime.version": "Lua 5.5",
-  "runtime.builtin": {
-    "basic": "disable",
-    "debug": "disable",
-    "io": "disable",
-    "os": "disable",
-    "package": "disable",
-    "string": "disable"
-  },
-  "workspace.library": ["tools/lua"]
-}
-```
+- **Source selection.** Each manifest identifies a sibling `source_file`.
+  The server matches its full file URI. A same-named file elsewhere uses
+  the session default context, empty unless supplied by the client.
+  If two manifests share a source, choose one explicitly. Duplicate leaf
+  types also prevent startup.
+- **Tree selection.** A leaf referenced by one supplied tree gets that
+  tree's shared keys. Repeat `--tree` for disjoint leaves. Multiple matching
+  trees produce a sorted list of candidates, so choose one per session.
+  Each supplied tree must reference at least one selected leaf.
+  A standalone leaf has no selected tree. Its context omits `Shared`, while
+  a selected tree with zero keys has an empty `Shared` map.
+- **Updates.** Queries and diagnostics use the editor's current text, even
+  for incomplete, unsaved changes. Restart the server after changing the
+  API, manifests, or tree files on disk. A client can also send the
+  `luascript/setDocumentContext` notification with `{uri, context}` for an
+  open document. Send a complete replacement. A valid update refreshes
+  diagnostics without a text edit. An invalid update reports the error via
+  `window/showMessage` and keeps the last good context. Closing and
+  reopening restores the startup context.
+
+Under the strict policy, a literal key must be declared in its scope.
+With `--allow-dynamic-memory` on the built-in host, undeclared keys are
+dynamic and declared keys stay typed. Use the same policy for exporting,
+serving, and checking. A published `--api` supplies its own policy. An
+unset memory key can read as `nil`, and `set(key, nil)` clears it. Host
+blackboard fields have separate rules. Only writable fields are offered
+by the host's `ctx.blackboard.set`, and `nil` cannot clear a host field.
 
 ## Step 6 — Write a leaf
 
-Three annotations connect a leaf to everything above:
+LuaScript binds the function that the file returns. Both a named function
+and `return function(ctx, args) ... end` work. This guard uses no arguments
+from a manifest, so it only declares its first parameter.
 
 ```lua
--- Retreats when wounded, otherwise keeps a speed buff up while a target is
--- close enough to matter.
----@param ctx BT.Context
----@return BT.Decision
 local function guard(ctx)
-	local target = ctx.observe()
-	if target == nil or target.distance > 3 then
-		return "failure"
-	end
+    local target = ctx.observe()
+    if target == nil or target.distance > 3 then
+        return "failure"
+    end
 
-	if ctx.self_hp < 40 then
-		ctx.flee()
-		return "success"
-	end
+    if ctx.self_hp < 40 then
+        ctx.flee()
+        return "success"
+    end
 
-	if not ctx.is_boosted("speed") then
-		ctx.boost("speed")
-	end
-	return "running"
+    if not ctx.is_boosted("speed") then
+        ctx.boost("speed")
+    end
+    return "running"
 end
 
 return guard
 ```
 
-Check it:
-
-```sh
-lua-language-server --check examples/codegen --checklevel=Information
-```
-
-```
-Diagnosis completed, no problems found
-```
-
-Now break something — change `ctx.observe` to `ctx.observer` — and check again:
-
-```
-examples/codegen/lua/guard.lua:7:21 [Warning] Undefined field `observer`. (undefined-field)
-```
-
-That error came from a Go doc comment and a Go signature. Nobody wrote it down
-twice.
+Try changing `"speed"` to `"speeed"` in the editor. The enum comes from
+the host's registered `Stat` values. For a list example, see
+[scout.lua](../examples/codegen/lua/scout.lua). `ctx.visible()[1]` has
+the same record type as a non-nil `ctx.observe()`, so completing
+`nearest.` offers `ref`, even when the runtime list happens to be empty.
 
 ## Step 7 — Test the leaf
 
-Embed the same file your editor checks, so the annotated source a designer
-edits is the source your tests execute:
+Go tests can analyze the original source of an embedded leaf without
+files or a subprocess. Use `github.com/cafecito-games/luascript/pkg/analysis`
+for the upstream types. In the codegen tests, `guardLeaf` is a `[]byte`
+populated by `//go:embed lua/guard.lua`.
 
 ```go
-//go:embed lua/guard.lua
-var guardLeaf []byte
+registry, err := codegen.NewRegistry()
+require.NoError(t, err)
+profile, err := registry.LuaProfile()
+require.NoError(t, err)
+validated, err := analysis.ValidateProfile(profile)
+require.NoError(t, err)
 
 leaf := bt.LuaLeafDescriptor{
     Type:       "lua:guard",
     APIVersion: bt.LuaLeafAPIVersion,
-    Source:     guardLeaf,
     SourceName: "lua/guard.lua",
+    Source:     guardLeaf,
 }
+document, err := registry.LuaDocumentContext(leaf, nil)
+require.NoError(t, err)
+result, err := bt.AnalyzeLua(validated, document, leaf.Source, analysis.DiagnoseOptions{})
+require.NoError(t, err)
+require.True(t, result.OK, "%v", result.Diagnostics)
 ```
 
-See [`surface_test.go`](../examples/codegen/surface_test.go) for the full
-example, which exercises a nil projection, an enum round-trip, and an action
-committing on success.
+Reuse the validated profile across leaves. The Go error reports an invalid
+input or a failed pass. Check `result.OK` too, since source errors and
+incomplete analysis are reported in the result.
 
-For leaves that live on disk with JSON manifests, `bt test --cases` runs
-declarative multi-tick scenarios instead. See the
-[README](../README.md#bt-test--declarative-scenarios).
+Choose the declaration source that matches your host.
+
+| Input | Go API |
+|---|---|
+| Manifest and optional tree, before compilation | Decode with `bt.DecodeLuaLeafManifest` and `bt.DecodeLuaTreeDeclarations`. Pass the descriptor and a `*bt.TreeDocument` to `registry.LuaDocumentContext`. Use `nil` for a standalone leaf. |
+| Published API | Decode with `bt.DecodeLuaLeafAPISpec`. Call `bt.BuildLuaProfile(spec)` and `bt.BuildLuaDocumentContext(spec, leaf, tree)`. |
+| Compiled set or overlay | Call `set.LuaDocumentContext(leaf.Type, treeName)` on the active set. This includes externally supplied shared keys and replacements. Iterate `set.LuaLeafTrees(leaf.Type)` to analyze every matching tree. An empty tree name selects the sole match, returns a standalone context for an unused leaf, or reports ambiguity. |
+
+The [codegen tests](../examples/codegen/luaprofile_test.go) check the real
+embedded leaves and introduce mistakes in memory. The [swarm tests](../examples/swarm/luaprofile_test.go)
+exercise a custom memory codec and an overlay. A codec can implement
+`bt.LuaTypeNamer` to publish a concrete Lua type. Opaque values remain
+dynamic, and the host still validates actual values at runtime.
 
 ## Step 8 — Guard it in CI
 
-Generated files rot the moment someone edits Go and forgets to regenerate. All
-three checks are cheap:
+`bt check` compiles and probes Lua leaves and builds the supplied trees.
+`--analyze-lua` adds a static pass after those checks, with no additional
+VM calls. The pass checks each distinct leaf type once per referencing tree
+and checks unused descriptors as standalone leaves. Supply every applicable
+tree to catch scripts that work under one shared schema and fail under
+another. For custom game surfaces, run the Go tests above or diagnose
+against the exported game contracts. `bt check` uses the CLI registry.
 
 ```sh
-# The generated bridge matches the Go source.
-go generate ./... && git diff --exit-code
-
-# The leaves type-check against the generated definitions.
-lua-language-server --check examples/codegen --checklevel=Information
-
-# The trees and leaves compile.
-bt check --lua-dir <your-lua-dir> <your-tree.json>
+go test -count=1 ./examples/... ./cmd/bt/... ./pkg/bt
+"$work/bt" check --analyze-lua --json --lua-dir examples/sentry/lua examples/sentry/sentry.json
+"$work/bt" test --lua-dir examples/sentry/lua --cases examples/sentry/cases.json examples/sentry/sentry.json
 ```
 
-This repo does the first as a Go test instead, which keeps it inside
-`task test`: see `TestCodegenExampleIsCurrent` and
-`TestCommittedDefinitionsAreCurrent`.
+For `bt check`, use the exit status in CI. A check with definite errors
+or incomplete analysis exits `1` with `ok: false`. A budget warning can
+indicate incomplete analysis, so preserve its severity and inspect the
+overall result. Incorrect usage exits `2`. JSON ranges count lines and
+UTF-16 code units from zero. The text report displays one-based locations.
+
+For `luascript diagnose`, exit `0` means the query ran. Inspect the returned
+diagnostics even on success. In a Go host, fail the test on either a
+non-nil error or `!result.OK`.
+
+Static analysis cannot establish how actions, quotas, or rollback behave
+across ticks. Keep runtime scenarios and host tests for those guarantees.
+The [sentry fixture](../examples/sentry/cases.json) checks the alert and
+patrol paths. Profile export, context export, headless diagnosis, and the
+editor server run without executing a leaf.
+
+## Keeping LuaLS during migration
+
+Existing `---@param ctx BT.Context` and `---@return BT.Decision` annotations
+can stay in place. For a LuaLS workspace, keep `.luarc.json`, generated
+definitions, and any parameter annotations. Try `bt lsp` on one leaf
+directory at a time. Configure a single language server per buffer to avoid
+duplicate diagnostics.
+
+The example still guards the generated LuaLS definitions in
+[`TestCommittedDefinitionsAreCurrent`](../examples/codegen/surface_test.go).
+Regenerate the bridge and definitions together with
+`go generate ./examples/codegen`. The same host can call
+`registry.LuaDefinitions(bt.LuaDefinitionsOptions{Namespace: "BT"})`
+or render a published API from the command line.
+
+```sh
+"$work/bt" describe --definitions --api "$work/game-api.json" --namespace BT > "$work/game.d.lua"
+"$work/luascript" describe --luarc
+"$work/luascript" describe --definitions > "$work/sandbox.d.lua"
+```
+
+For the CLI registry, omit `--api`. Check the committed sentry definitions
+against current output with the following commands.
+
+```sh
+"$work/bt" describe --definitions > "$work/bt.d.lua"
+diff examples/sentry/tools/lua/bt.d.lua "$work/bt.d.lua"
+```
+
+Put the definition files in the workspace's library directory and merge
+the builtin settings from `--luarc` into [.luarc.json](../examples/sentry/.luarc.json).
+If you already run `lua-language-server --check examples/codegen --checklevel=Information`,
+you can keep that separate LuaLS check alongside the Go suite.
 
 ## Adopting incrementally
 
