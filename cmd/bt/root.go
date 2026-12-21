@@ -53,7 +53,10 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 
-	err := root.Execute()
+	command, err := root.ExecuteC()
+	if command != nil && command.Name() == "lsp" {
+		app.jsonOutput = false
+	}
 	if err == nil {
 		return exitCodeOK
 	}
@@ -98,6 +101,7 @@ func (app *cliApp) newRootCommand() *cobra.Command {
 
 	root.AddCommand(
 		app.newDescribeCommand(),
+		app.newLSPCommand(),
 		app.newCodegenCommand(),
 		app.newCheckCommand(),
 		app.newRenderCommand(),
