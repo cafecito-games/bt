@@ -242,6 +242,20 @@ func TestStagedActionsHonorCommitSemantics(t *testing.T) {
 	}
 }
 
+func scoutDescriptor() bt.LuaLeafDescriptor {
+	return bt.LuaLeafDescriptor{
+		Type:       "lua:scout",
+		APIVersion: bt.LuaLeafAPIVersion,
+		Source:     scoutLeaf,
+		SourceName: "lua/scout.lua",
+		StateKeys: []bt.MemoryKeyDeclaration{
+			{Name: "nearest_ref", Type: bt.MemoryValueTypeString},
+			{Name: "nearest_gap", Type: bt.MemoryValueTypeInt64},
+			{Name: "squad", Type: bt.MemoryValueTypeInt64},
+		},
+	}
+}
+
 // TestGeneratedSurfaceProjectsListsAndOptionals exercises the type shapes the
 // generator grew beyond scalars: a list of records, a plain int, a nullable
 // integer, and a host call that returns an error.
@@ -254,17 +268,7 @@ func TestGeneratedSurfaceProjectsListsAndOptionals(t *testing.T) {
 	treeSet, err := registry.CompileTreeSet(
 		map[string][]byte{"scout.json": []byte(
 			`{"schema_version":1,"name":"scout","root":{"type":"lua:scout"}}`)},
-		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{{
-			Type:       "lua:scout",
-			APIVersion: bt.LuaLeafAPIVersion,
-			Source:     scoutLeaf,
-			SourceName: "lua/scout.lua",
-			StateKeys: []bt.MemoryKeyDeclaration{
-				{Name: "nearest_ref", Type: bt.MemoryValueTypeString},
-				{Name: "nearest_gap", Type: bt.MemoryValueTypeInt64},
-				{Name: "squad", Type: bt.MemoryValueTypeInt64},
-			},
-		}}},
+		bt.CompileOptions{LuaLeaves: []bt.LuaLeafDescriptor{scoutDescriptor()}},
 	)
 	require.NoError(t, err)
 

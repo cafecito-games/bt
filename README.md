@@ -40,7 +40,7 @@ go get github.com/cafecito-games/bt/pkg/bt
 | **Sandboxed** | Lua leaves get no `io`, no `os`, no `debug`, no filesystem `require`, no bytecode loading — only the host surface you register, charged against per-call and per-tick budgets. |
 | **Transactional** | A faulting leaf rolls back every staged blackboard field, memory write, and host intent, records a bounded diagnostic, and returns `Failure`. The tick keeps going. |
 | **Lean native path** | Your host blackboard struct is embedded by value, so ticking native nodes and composites adds no heap allocations of its own. Lua projections are built lazily, only when a Lua leaf actually runs. |
-| **Agent-friendly** | Every CLI command emits structured JSON with stable diagnostic codes and predictable exit codes, so humans and AI coding agents read the same output. |
+| **Authoring tools** | LuaScript gives editors and CI the same host types, leaf arguments, memory keys, and diagnostic codes. |
 
 ## Quick start
 
@@ -243,9 +243,6 @@ private state keys:
 ```
 
 ```lua
----@param ctx BT.Context
----@param args { threshold: integer }
----@return BT.Decision
 local function raise_alert(ctx, args)
 	if ctx.env.hp >= args.threshold then
 		return "failure"
@@ -260,9 +257,9 @@ return raise_alert
 ```
 
 The module returns a function. The function returns `"running"`, `"success"`, or
-`"failure"` — anything else is a fault. The `---@` annotations are not required
-by the runtime; they are what gives designers autocomplete and errors in their
-editor. See [Editor tooling](#editor-tooling) below.
+`"failure"`. Any other first result is a fault. LuaScript binds the first two
+parameters by position, even if you rename them or omit an unused second
+parameter. Existing LuaLS annotations can stay in the source.
 
 ### What `ctx` holds
 
@@ -280,9 +277,12 @@ editor. See [Editor tooling](#editor-tooling) below.
 `pairs` iterates in sorted order, and the memo cache is invalidated on every
 mutating host call so staged writes are immediately visible.
 
-Memory is **strict** by default: reading or writing an undeclared key is a
-fault, not a silent `nil`. `--allow-dynamic-memory` relaxes this to a bounded
-dynamic policy for prototyping.
+Memory is **strict** by default. Reading an undeclared key faults the leaf.
+Writing or clearing one returns `false`. Reading an unset declared key yields
+`nil`, and writing `nil` clears it. On hosts without blackboard fields,
+`ctx.blackboard.get`, `set`, and `clear` also access shared memory directly.
+With `--allow-dynamic-memory`, undeclared keys are bounded at runtime and
+declared keys keep their types.
 
 ### Commit semantics
 
@@ -294,119 +294,61 @@ dynamic policy for prototyping.
 | fault | **roll back** | **roll back** | **roll back** | `Failure` |
 
 A fault is any of: a Lua runtime error, an invalid status return, an undeclared
-strict memory access, host-call exhaustion, or a per-call or per-tick budget
+strict memory read, host-call exhaustion, or a per-call or per-tick budget
 overrun. It is recorded as a bounded `LuaFault` with a reason code, and the
 tree keeps ticking.
 
 ### Editor tooling
 
-Lua leaves are authored by people who do not read the Go host. Give them a
-typed `ctx` and the sandbox becomes discoverable: autocomplete on
-`ctx.blackboard.custom`, a red squiggle on `ctx.staet`, and hover docs on every
-action you registered.
-
-Two generated artifacts drive this, both consumed by
-[lua-language-server](https://luals.github.io).
-
-**1. The sandbox surface** — which Lua 5.5 builtins actually exist.
-[luascript](https://github.com/cafecito-games/luascript) emits both pieces:
+Start with [sentry](examples/sentry). From the repository root with Go 1.26+,
+check the tree and its Lua leaves, then run the two behavior scenarios.
 
 ```sh
-luascript describe --luarc        # .luarc.json snippet disabling absent builtins
-luascript describe --definitions  # ---@meta definitions for the sandbox stdlib
+go run ./cmd/bt check --analyze-lua --json --lua-dir examples/sentry/lua examples/sentry/sentry.json
+go run ./cmd/bt test --lua-dir examples/sentry/lua --cases examples/sentry/cases.json examples/sentry/sentry.json
 ```
 
-**2. The host surface** — your `ctx`. `bt` generates this from the registry, so
-the definitions cannot drift from the bridge they describe. Which Lua type each
-Go value becomes is luascript's own answer, the same one it gives for the
-sandbox surface above, so the two files cannot disagree:
+Configure your editor's Lua language client to launch this command over stdio
+from the same directory. The server is built into `bt`.
 
 ```sh
-bt describe --definitions > tools/lua/bt.d.lua
+go run ./cmd/bt lsp --lua-dir examples/sentry/lua --tree examples/sentry/sentry.json
 ```
 
-That command types the built-in CLI surface. Your own host registers its own
-fields and actions, so generate from your own registry instead — `--namespace`
-is the class and alias prefix:
+Open `raise-alert.lua` and complete `args.` to see `threshold`. In
+`patrol.lua`, complete the key in `ctx.state.get("")` to see `steps`.
+Both leaves can read and write `alert_level` in `ctx.blackboard.custom`.
+Try `ctx.staet` in an unsaved buffer to see the diagnostic and suggested fix.
 
-```go
-definitions, err := registry.LuaDefinitions(bt.LuaDefinitionsOptions{
-    Namespace: "UzirBT",
-    Header:    []string{"Generated from the host registry. Do not edit."},
-})
-```
-
-The output is one `---@class` per structured value and one `---@field` per
-context field, query, and action, with every `description` carried through as
-hover documentation:
-
-```lua
----@meta _
-
----The status a leaf returns.
----@alias BT.Decision
----| "failure"
----| "running"
----| "success"
-
----@class BT.State
----@field clear fun(key: string): boolean # Stages clearing key in this node instance's private script memory; returns false on an undeclared key.
----@field get fun(key: string): boolean | integer | number | string | nil # Reads the staged or committed value of key in this node instance's private script memory; faults under the strict memory policy when the key is undeclared, and returns nil when the key is unset.
----@field set fun(key: string, value: boolean | integer | number | string | nil): boolean # Stages a validated write into this node instance's private script memory, or clears the key when value is nil; returns false without mutating on an undeclared key, a type mismatch, or an oversized string.
-
----@class BT.Context
----@field blackboard BT.Blackboard # Host blackboard fields plus tree-shared host-owned typed script memory (custom).
----@field emit fun(name: string, payload?: any): boolean # Stages an event emitted if the leaf returns running or success; discarded on failure or fault.
----@field env table # Read-only frozen table decoded from the tick's JSON --env input (empty table when omitted).
----@field state BT.State # Host-owned typed memory private to this node instance, declared by the leaf's state_keys.
-```
-
-Structure comes from the spec, not from naming luck. A query named
-`blackboard.custom.get` becomes a method on the class generated for
-`ctx.blackboard.custom`; a `LuaFieldDoc` with nested `Fields` becomes its own
-class; `list<table>` becomes `Class[]`; `ReturnFields` types a table return;
-and a method shadows a same-named field, so a callable field documents as a
-function signature. Rendering fails closed if a method nests under a context
-field that does not exist, rather than silently dropping it.
-
-Drop both definition files into one directory and point the workspace at it:
-
-```json
-{
-  "runtime.version": "Lua 5.5",
-  "runtime.builtin": {
-    "basic": "disable",
-    "debug": "disable",
-    "io": "disable",
-    "os": "disable",
-    "package": "disable",
-    "string": "disable"
-  },
-  "workspace.library": ["tools/lua"]
-}
-```
-
-Commit the generated definitions so a fresh checkout has working editors, and
-guard them in CI — the output is deterministic, so a diff is the whole check:
+Two declarations drive these queries. The **profile** describes the sandbox
+and registered host API, including the three allowed status strings. A
+**document context** adds one leaf's arguments and private keys, its host's
+writable blackboard fields, and the selected tree's shared keys. Export both
+to run the same analysis outside an editor.
 
 ```sh
-diff <(bt describe --definitions) tools/lua/bt.d.lua
+out=$(mktemp -d)
+go run ./cmd/bt describe --profile > "$out/profile.json"
+go run ./cmd/bt describe --context --lua-leaf examples/sentry/lua/raise-alert.json \
+  --tree examples/sentry/sentry.json > "$out/context.json"
+go run github.com/cafecito-games/luascript/cmd/luascript diagnose --json \
+  --profile "$out/profile.json" --context "$out/context.json" examples/sentry/lua/raise-alert.lua
 ```
 
-[`examples/sentry`](examples/sentry) is a working instance of this layout:
-`.luarc.json`, a generated `tools/lua/bt.d.lua`, and annotated leaves. It checks
-clean, and a mistyped field is a real error:
+For a game-specific bridge, publish `registry.LuaLeafAPIMetadata()` as JSON
+and pass `--api game-api.json` to both exports and `bt lsp`. In Go, use
+`registry.LuaProfile()`, `registry.LuaDocumentContext(leaf, tree)`, and
+`bt.AnalyzeLua`. The [tutorial](docs/tutorial.md) walks through a generated
+host, embedded leaves, effective `TreeSet` declarations, and CI checks.
 
-```console
-$ lua-language-server --check examples/sentry --checklevel=Information
-Diagnosis completed, no problems found
+#### Keeping LuaLS
 
-$ lua-language-server --check examples/sentry --checklevel=Information   # after a typo
-examples/sentry/lua/patrol.lua:6:6 [Warning] Undefined field `staet`. (undefined-field)
-```
-
-Run that alongside `bt check` and a mistyped field never reaches a tree
-document.
+Existing [LuaLS](https://luals.github.io) workspaces can keep their
+`.luarc.json`, annotations, and generated definitions. Use
+`bt describe --definitions` for the CLI registry, add
+`--api game-api.json` for a published host, or call
+`registry.LuaDefinitions` in Go. The [migration guide](docs/tutorial.md#keeping-luals-during-migration)
+shows how to keep drift checks while moving leaf files to `bt lsp`.
 
 ### Budgets
 
@@ -417,9 +359,11 @@ a fault, which is a rollback, which is a `Failure`.
 
 ## CLI
 
-The `bt` command compiles, renders, runs, and tests trees from disk. Every
-command takes `--json`; exit codes are `0` ok, `1` validation/test/fault
-failure, `2` invalid invocation.
+The `bt` command compiles, renders, runs, and tests trees from disk.
+Use `--json` for structured reports. The CLI returns `0` on success, `1` on
+validation or execution failure, and `2` for invalid usage. To use the
+commands from this checkout, build with `go build -o bt ./cmd/bt` and run
+`./bt`. For a released version, use one of these installation commands.
 
 ```sh
 brew install cafecito-games/tap/bt
@@ -452,6 +396,29 @@ Failures carry a machine-readable code, source, and path:
   ]
 }
 ```
+
+Add `--analyze-lua` to check every distinct leaf and tree pairing after
+normal compilation, callability probes, and tree builds. The extra analysis
+runs on the original source without another VM call. It checks the built-in
+CLI host. For other hosts use the Go API or the exported contracts above.
+
+JSON findings include the source filename, leaf type, applicable tree,
+LuaScript diagnostic code and severity, and a zero-based UTF-16 range. Text
+locations start at one. Errors and incomplete analysis, including exhausted
+budgets, produce `ok: false` and exit `1`. Ordinary warnings retain their
+severity. Run `bt test` to verify actual behavior across ticks.
+
+### `bt lsp` — Lua editor server
+
+Use `--lua-dir` for a directory of manifests or repeat `--lua-leaf` to select
+individual manifests. Each source URI must identify one leaf. Each `--tree`
+must reference a selected leaf. You can repeat `--tree` for disjoint sets
+of leaves. If multiple trees use one leaf, launch the server with the tree
+you are editing. Unmatched leaves have standalone contexts.
+The server reads declarations at startup
+and uses unsaved editor text for queries. Restart after changing declarations.
+Standard input and output carry the protocol, so use file paths and omit
+`--json`.
 
 ### `bt render` — deterministic outline
 
@@ -536,8 +503,13 @@ side-effect channels those actions stage onto, every Lua limit, the commit
 semantics table, and the full list of fault reasons. Point a
 code generator or an AI agent at it rather than hardcoding the surface.
 
-`bt describe --definitions` renders the same contract as Lua Language Server
-type definitions — see [Editor tooling](#editor-tooling).
+Choose one output mode per invocation. `--profile` and `--context` each emit
+one raw LuaScript JSON document. `--definitions` emits LuaLS definitions and
+accepts a `--namespace` prefix. Each mode accepts `--api` with a raw
+`LuaLeafAPISpec`. For `--context`, supply one `--lua-leaf` manifest and
+optionally one `--tree` that references that leaf type. One input can use
+`-` for stdin. Exports read declarations without opening or executing Lua
+source. See [Editor tooling](#editor-tooling) for runnable commands.
 
 ## Examples
 
@@ -548,7 +520,7 @@ and hover docs.
 | | |
 |---|---|
 | [`examples/guard`](examples/guard) | Native Go nodes, a struct-backed ECS blackboard, a custom Lua bridge, and build-time parameter binding. |
-| [`examples/sentry`](examples/sentry) | A CLI-only tree: shared blackboard keys, two typed Lua leaves, a scenario fixture, and a `lua-language-server` workspace. |
+| [`examples/sentry`](examples/sentry) | Two typed Lua leaves sharing a tree, scenario fixtures, and both LuaScript and LuaLS workflows. |
 | [`examples/codegen`](examples/codegen) | The generated path: a host surface declared as plain Go, with `bt codegen` producing the bridge and the editor types. |
 | [`examples/swarm`](examples/swarm) | A town of behavior trees under load: tree documents with `bind`, `include_when`, and an `Overlay` tier, a custom memory value type, and a report of what ticking it costs in time, allocations, and Lua budget. |
 
