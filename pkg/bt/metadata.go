@@ -3,7 +3,13 @@
 
 package bt
 
-import "fmt"
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+)
 
 // ParamMetadata describes one parameter accepted by a registered node type.
 type ParamMetadata struct {
@@ -159,6 +165,25 @@ type LuaLeafAPISpec struct {
 	Channels          []LuaChannelDoc       `json:"channels,omitempty"`
 	CommitSemantics   LuaCommitSemanticsDoc `json:"commit_semantics"`
 	FaultReasons      []LuaFaultReason      `json:"fault_reasons"`
+}
+
+// DecodeLuaLeafAPISpec strictly decodes one published API document. Use
+// BuildLuaProfile or BuildLuaDocumentContext to validate the declarations
+// and their versions before passing them to LuaScript.
+func DecodeLuaLeafAPISpec(data []byte, source string) (LuaLeafAPISpec, error) {
+	if err := validateDocumentShape(data, source, false); err != nil {
+		return LuaLeafAPISpec{}, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var spec LuaLeafAPISpec
+	if err := decoder.Decode(&spec); err != nil {
+		return LuaLeafAPISpec{}, fmt.Errorf("bt: decoding Lua API %s: %w", source, err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return LuaLeafAPISpec{}, fmt.Errorf("bt: decoding Lua API %s: trailing data after document", source)
+	}
+	return spec, nil
 }
 
 // NodeCatalogMetadata returns sorted, read-only metadata for every registered
