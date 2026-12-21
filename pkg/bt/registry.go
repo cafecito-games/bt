@@ -232,27 +232,14 @@ func (registry *Registry[B, E, P]) RegisterIncludePredicate(name string, predica
 
 // RegisterEnum registers a named enum catalog usable by Lua leaf parameters.
 func (registry *Registry[B, E, P]) RegisterEnum(spec EnumSpec) error {
-	if spec.Name == "" {
-		return fmt.Errorf("bt: enum name must not be empty")
-	}
-	if len(spec.Values) == 0 {
-		return fmt.Errorf("bt: enum %q must declare at least one value", spec.Name)
-	}
 	if _, exists := registry.enums[spec.Name]; exists {
 		return fmt.Errorf("bt: enum %q is already registered", spec.Name)
 	}
-	allowed := make(map[string]struct{}, len(spec.Values))
-	valuesCopy := make([]EnumValue, len(spec.Values))
-	for index, member := range spec.Values {
-		if member.Value == "" {
-			return fmt.Errorf("bt: enum %q contains an empty member value", spec.Name)
-		}
-		if _, duplicate := allowed[member.Value]; duplicate {
-			return fmt.Errorf("bt: enum %q declares duplicate value %q", spec.Name, member.Value)
-		}
-		allowed[member.Value] = struct{}{}
-		valuesCopy[index] = member
+	allowed, err := validateEnumMembers(spec)
+	if err != nil {
+		return err
 	}
+	valuesCopy := append([]EnumValue(nil), spec.Values...)
 	registry.enums[spec.Name] = compiledEnum{
 		spec: EnumSpec{
 			Name:        spec.Name,
@@ -262,6 +249,26 @@ func (registry *Registry[B, E, P]) RegisterEnum(spec EnumSpec) error {
 		allowed: allowed,
 	}
 	return nil
+}
+
+func validateEnumMembers(spec EnumSpec) (map[string]struct{}, error) {
+	if spec.Name == "" {
+		return nil, fmt.Errorf("bt: enum name must not be empty")
+	}
+	if len(spec.Values) == 0 {
+		return nil, fmt.Errorf("bt: enum %q must declare at least one value", spec.Name)
+	}
+	allowed := make(map[string]struct{}, len(spec.Values))
+	for _, member := range spec.Values {
+		if member.Value == "" {
+			return nil, fmt.Errorf("bt: enum %q contains an empty member value", spec.Name)
+		}
+		if _, duplicate := allowed[member.Value]; duplicate {
+			return nil, fmt.Errorf("bt: enum %q declares duplicate value %q", spec.Name, member.Value)
+		}
+		allowed[member.Value] = struct{}{}
+	}
+	return allowed, nil
 }
 
 // SetLuaBridge configures the LuaBridge used to compile and execute Lua leaves

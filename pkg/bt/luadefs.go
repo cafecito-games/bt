@@ -147,8 +147,9 @@ func (registry *Registry[B, E, P]) LuaDefinitions(options LuaDefinitionsOptions)
 	return RenderLuaDefinitions(spec, options)
 }
 
-// luaDefinitionsMethod is one query or action resolved to its parent path.
-type luaDefinitionsMethod struct {
+// luaSurfaceMethod is one query or action resolved to its parent path.
+type luaSurfaceMethod struct {
+	channel      string
 	name         string
 	parameters   []LuaFunctionParamDoc
 	returns      string
@@ -173,12 +174,7 @@ type luaDefinitionsProjector struct {
 	// The built-in types are absent: the renderer already knows their Lua
 	// types, and a host cannot redefine them.
 	memoryTypes map[string]string
-	// byParent preserves declaration order within each parent path.
-	byParent map[string][]luaDefinitionsMethod
-	// names answers whether a parent path declares a method of a given name.
-	names map[string]map[string]bool
-	// emitted records which parent paths produced a class.
-	emitted map[string]bool
+	luaMethodIndex
 	// classPaths maps each projected class name onto the path that produced it,
 	// so a record reachable from several paths is projected once and the second
 	// path is checked rather than silently dropped.
@@ -188,18 +184,28 @@ type luaDefinitionsProjector struct {
 	conflicts []string
 }
 
-func (projector *luaDefinitionsProjector) collectMethods(spec LuaLeafAPISpec) error {
-	projector.byParent = make(map[string][]luaDefinitionsMethod)
+// luaMethodIndex gives both Lua projections the same dotted paths and shadowing rules.
+type luaMethodIndex struct {
+	// byParent preserves declaration order within each parent path.
+	byParent map[string][]luaSurfaceMethod
+	// names answers whether a parent path declares a method of a given name.
+	names map[string]map[string]bool
+	// emitted records which parent paths produced a class.
+	emitted map[string]bool
+}
+
+func (projector *luaMethodIndex) collectMethods(spec LuaLeafAPISpec) error {
+	projector.byParent = make(map[string][]luaSurfaceMethod)
 	projector.names = make(map[string]map[string]bool)
 	projector.emitted = make(map[string]bool)
 
-	add := func(method luaDefinitionsMethod, qualifiedName string) error {
+	add := func(method luaSurfaceMethod, qualifiedName string) error {
 		parent, _, leaf := cutLast(qualifiedName, ".")
-		if leaf == "" {
-			return fmt.Errorf("bt: lua definitions method name %q must not be empty", qualifiedName)
+		if leaf == "" || strings.HasPrefix(qualifiedName, ".") || strings.Contains(qualifiedName, "..") {
+			return fmt.Errorf("bt: lua method name %q has an empty component", qualifiedName)
 		}
 		if projector.names[parent][leaf] {
-			return fmt.Errorf("bt: lua definitions declare method %q more than once", qualifiedName)
+			return fmt.Errorf("bt: lua API declares method %q more than once", qualifiedName)
 		}
 		method.name = leaf
 		projector.byParent[parent] = append(projector.byParent[parent], method)
@@ -211,7 +217,7 @@ func (projector *luaDefinitionsProjector) collectMethods(spec LuaLeafAPISpec) er
 	}
 
 	for _, query := range spec.Queries {
-		err := add(luaDefinitionsMethod{
+		err := add(luaSurfaceMethod{
 			parameters:   query.Parameters,
 			returns:      query.Returns,
 			returnNil:    query.Nullable,
@@ -224,7 +230,8 @@ func (projector *luaDefinitionsProjector) collectMethods(spec LuaLeafAPISpec) er
 		}
 	}
 	for _, action := range spec.Actions {
-		err := add(luaDefinitionsMethod{
+		err := add(luaSurfaceMethod{
+			channel:      action.Channel,
 			parameters:   action.Parameters,
 			returns:      action.Returns,
 			returnNil:    action.Nullable,
@@ -241,7 +248,7 @@ func (projector *luaDefinitionsProjector) collectMethods(spec LuaLeafAPISpec) er
 
 // unreachableMethodPaths lists parent paths that declared methods but never
 // produced a class, which means the methods would be silently dropped.
-func (projector *luaDefinitionsProjector) unreachableMethodPaths() []string {
+func (projector *luaMethodIndex) unreachableMethodPaths() []string {
 	var missing []string
 	for _, query := range sortedKeys(projector.byParent) {
 		if query != "" && !projector.emitted[query] {
@@ -252,12 +259,14 @@ func (projector *luaDefinitionsProjector) unreachableMethodPaths() []string {
 }
 
 func (projector *luaDefinitionsProjector) className(path string) string {
+	return projector.namespace + "." + luaClassName(path)
+}
+
+func luaClassName(path string) string {
 	if path == "" {
-		return projector.namespace + ".Context"
+		return "Context"
 	}
 	var builder strings.Builder
-	builder.WriteString(projector.namespace)
-	builder.WriteByte('.')
 	for part := range strings.SplitSeq(strings.ReplaceAll(path, ".", "_"), "_") {
 		builder.WriteString(titleCaseWord(part))
 	}
@@ -391,7 +400,7 @@ func (projector *luaDefinitionsProjector) projectField(path string, field LuaFie
 
 func (projector *luaDefinitionsProjector) projectMethod(
 	path string,
-	method luaDefinitionsMethod,
+	method luaSurfaceMethod,
 ) luascript.SurfaceFunction {
 	projected := luascript.SurfaceFunction{
 		Name:        method.name,
