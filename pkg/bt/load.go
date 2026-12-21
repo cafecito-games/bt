@@ -119,21 +119,9 @@ func (registry *Registry[B, E, P]) compileTreeDocument(
 	externalSharedKeys []MemoryKeyDeclaration,
 	limits TreeCompileLimits,
 ) (*compiledTree[B, E, P], error) {
-	document, err := decodeTreeDocument(data, source)
+	document, err := DecodeLuaTreeDeclarations(data, source)
 	if err != nil {
 		return nil, err
-	}
-	if err := validateDocumentShape(data, source, true); err != nil {
-		return nil, err
-	}
-	if document.SchemaVersion != TreeSchemaVersion {
-		return nil, &SchemaVersionError{Source: source, Got: document.SchemaVersion, Want: TreeSchemaVersion}
-	}
-	if document.Name == "" {
-		return nil, &MissingDocumentFieldError{Source: source, Field: "name"}
-	}
-	if document.Root == nil {
-		return nil, &MissingDocumentFieldError{Source: source, Field: "root"}
 	}
 
 	sharedKeys := document.SharedBlackboardKeys
@@ -183,6 +171,37 @@ func (registry *Registry[B, E, P]) compileTreeDocument(
 		labels:             labels,
 		sharedMemorySchema: sharedSchema,
 	}, nil
+}
+
+// DecodeLuaTreeDeclarations strictly decodes a tree and checks its header
+// without compiling nodes, loading leaf sources, or invoking a Lua VM.
+// BuildLuaDocumentContext checks the selected leaf and shared memory schema.
+// Use Registry.ParseTreeDocument for full compilation and binding checks.
+func DecodeLuaTreeDeclarations(data []byte, source string) (*TreeDocument, error) {
+	document, err := decodeTreeDocument(data, source)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateDocumentShape(data, source, true); err != nil {
+		return nil, err
+	}
+	if err := document.validateHeader(source); err != nil {
+		return nil, err
+	}
+	return document, nil
+}
+
+func (document *TreeDocument) validateHeader(source string) error {
+	if document.SchemaVersion != TreeSchemaVersion {
+		return &SchemaVersionError{Source: source, Got: document.SchemaVersion, Want: TreeSchemaVersion}
+	}
+	if document.Name == "" {
+		return &MissingDocumentFieldError{Source: source, Field: "name"}
+	}
+	if document.Root == nil {
+		return &MissingDocumentFieldError{Source: source, Field: "root"}
+	}
+	return nil
 }
 
 func decodeTreeDocument(data []byte, source string) (*TreeDocument, error) {
