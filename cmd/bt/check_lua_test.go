@@ -83,7 +83,8 @@ func TestCheckLuaAnalysisDistinctTreesAndStandaloneLeaves(t *testing.T) {
 	source := `return function(ctx) ctx.blackboard.set("level", 1) return "success" end`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "guard.lua"), []byte(source), 0o600))
 	tree := func(name, kind string) string {
-		file := filepath.Join(dir, name+".json")
+		require.NoError(t, os.Mkdir(filepath.Join(dir, name), 0o700))
+		file := filepath.Join(dir, name, "tree.json")
 		doc := fmt.Sprintf(`{"schema_version":1,"name":%q,
 			"shared_blackboard_keys":[{"name":"level","type":%q}],
 			"root":{"type":"Sequence","children":[{"type":"lua:guard"},{"type":"lua:guard"}]}}`, name, kind)
@@ -92,11 +93,15 @@ func TestCheckLuaAnalysisDistinctTreesAndStandaloneLeaves(t *testing.T) {
 	}
 	a, b := tree("a", "string"), tree("b", "int32")
 	report, first := runAnalysisCheck(t, exitCodeFailure, "--analyze-lua", "--lua-leaf", manifest, b, a)
+	require.Len(t, report.Trees, 2)
+	assert.Equal(t, a, report.Trees[0].Source)
+	assert.Equal(t, b, report.Trees[1].Source)
 	require.Len(t, report.Diagnostics, 1)
 	assert.Equal(t, "a", report.Diagnostics[0].Tree)
 	assert.Equal(t, "argument-type", report.Diagnostics[0].Code)
 	_, reversed := runAnalysisCheck(t, exitCodeFailure, "--analyze-lua", "--lua-leaf", manifest, a, b)
 	assert.Equal(t, first, reversed)
+	runAnalysisCheck(t, exitCodeUsage, "--analyze-lua", "--lua-leaf", manifest, a, a)
 	runAnalysisCheck(t, exitCodeOK, "--analyze-lua", "--lua-leaf", manifest, b)
 	standalone, _ := runAnalysisCheck(t, exitCodeFailure, "--analyze-lua", "--lua-leaf", manifest)
 	require.Len(t, standalone.Diagnostics, 1)

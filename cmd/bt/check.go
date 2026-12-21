@@ -5,6 +5,8 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
+	"slices"
 
 	"github.com/cafecito-games/luascript/pkg/analysis"
 	"github.com/spf13/cobra"
@@ -60,13 +62,34 @@ func (app *cliApp) newCheckCommand() *cobra.Command {
 				return app.reportCheckFailure(err)
 			}
 
+			// Keep the familiar short labels where possible. When two paths
+			// share a basename, disambiguate both regardless of input order.
+			var basenames map[string]int
+			if analyzeLua {
+				args = slices.Clone(args)
+				slices.Sort(args)
+				basenames = make(map[string]int, len(args))
+				for i, path := range args {
+					if i > 0 && path == args[i-1] {
+						return &cliError{exitCode: exitCodeUsage, message: fmt.Sprintf("duplicate tree input %q", path)}
+					}
+					basenames[filepath.Base(path)]++
+				}
+			}
 			documents := make(map[string][]byte, len(args))
 			for _, filePath := range args {
 				data, source, readErr := app.readInputBytes(filePath)
 				if readErr != nil {
 					return &cliError{exitCode: exitCodeUsage, message: readErr.Error()}
 				}
-				if _, exists := documents[source]; exists {
+				if analyzeLua {
+					if filePath != "-" && basenames[source] > 1 {
+						source = filePath
+					}
+					if _, exists := documents[source]; exists {
+						return &cliError{exitCode: exitCodeUsage, message: fmt.Sprintf("duplicate tree source %q", source)}
+					}
+				} else if _, exists := documents[source]; exists {
 					source = filePath
 				}
 				documents[source] = data
