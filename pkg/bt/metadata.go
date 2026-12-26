@@ -4,11 +4,7 @@
 package bt
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 )
 
 // ParamMetadata describes one parameter accepted by a registered node type.
@@ -171,17 +167,12 @@ type LuaLeafAPISpec struct {
 // BuildLuaProfile or BuildLuaDocumentContext to validate the declarations
 // and their versions before passing them to LuaScript.
 func DecodeLuaLeafAPISpec(data []byte, source string) (LuaLeafAPISpec, error) {
-	if err := validateDocumentShape(data, source, false); err != nil {
-		return LuaLeafAPISpec{}, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
 	var spec LuaLeafAPISpec
-	if err := decoder.Decode(&spec); err != nil {
-		return LuaLeafAPISpec{}, fmt.Errorf("bt: decoding Lua API %s: %w", source, err)
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return LuaLeafAPISpec{}, fmt.Errorf("bt: decoding Lua API %s: trailing data after document", source)
+	err := decodeStrict(data, source, false, &spec, func(err error) error {
+		return fmt.Errorf("bt: decoding Lua API %s: %w", source, err)
+	})
+	if err != nil {
+		return LuaLeafAPISpec{}, err
 	}
 	return spec, nil
 }
