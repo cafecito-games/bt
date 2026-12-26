@@ -570,10 +570,13 @@ func sortedKeys[V any](entries map[string]V) []string {
 	return keys
 }
 
+// nodeDecorator optionally wraps each node as it is built.
+type nodeDecorator[B, E, P any] func(compiled *compiledNode[B, E, P], node Node[B, E]) Node[B, E]
+
 func (compiled *compiledNode[B, E, P]) buildNode(
 	registry *Registry[B, E, P],
 	params P,
-	hook TraceHook[B, E],
+	decorate nodeDecorator[B, E, P],
 	treeSharedSchema *compiledMemorySchema,
 ) (Node[B, E], bool, error) {
 	if compiled.include != "" && !registry.includePredicates[compiled.include](params) {
@@ -581,8 +584,8 @@ func (compiled *compiledNode[B, E, P]) buildNode(
 	}
 	if compiled.luaLeaf != nil {
 		node := compiled.buildLuaLeafNode(params, treeSharedSchema)
-		if hook != nil {
-			return &tracedNode[B, E]{path: compiled.nodePath, hook: hook, child: node}, true, nil
+		if decorate != nil {
+			return decorate(compiled, node), true, nil
 		}
 		return node, true, nil
 	}
@@ -599,7 +602,7 @@ func (compiled *compiledNode[B, E, P]) buildNode(
 	case ShapeComposite:
 		children := make([]Node[B, E], 0, len(compiled.children))
 		for _, compiledChild := range compiled.children {
-			child, included, err := compiledChild.buildNode(registry, params, hook, treeSharedSchema)
+			child, included, err := compiledChild.buildNode(registry, params, decorate, treeSharedSchema)
 			if err != nil {
 				return nil, false, err
 			}
@@ -617,7 +620,7 @@ func (compiled *compiledNode[B, E, P]) buildNode(
 		}
 		fields.Field(compiled.registration.childrenIndex).Set(reflect.ValueOf(children))
 	case ShapeDecorator:
-		child, included, err := compiled.child.buildNode(registry, params, hook, treeSharedSchema)
+		child, included, err := compiled.child.buildNode(registry, params, decorate, treeSharedSchema)
 		if err != nil {
 			return nil, false, err
 		}
@@ -636,8 +639,8 @@ func (compiled *compiledNode[B, E, P]) buildNode(
 	if !ok {
 		return nil, false, fmt.Errorf("bt: registered type %s does not implement Node", compiled.registration.name)
 	}
-	if hook != nil {
-		return &tracedNode[B, E]{path: compiled.nodePath, hook: hook, child: node}, true, nil
+	if decorate != nil {
+		return decorate(compiled, node), true, nil
 	}
 	return node, true, nil
 }

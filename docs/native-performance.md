@@ -95,6 +95,29 @@ The cause remains unresolved. A separate mixed native/Lua control from
 `2458196734d37bd76110861c8802e7c57050b659` ran both leaves in 310.8 ns
 direct versus 307.4 ns after fallback (six 300 ms pairs, 0 B/op).
 
+## Go 1.27 baseline
+
+The measurements above used Go 1.26.12. This section compares bt `a578de6`
+on Go 1.26.12 and 1.27.5, and `a2ff4b6` on 1.27.5, on the same machine with
+GOMAXPROCS=2. Rows show medians of six fresh processes per side (twelve for
+Lua) in rotating order, with 100–120 ms per benchmark. The machine was shared,
+so treat differences under about 10% as indicative. Uzir was not measured.
+
+| Workload | Old, 1.26 | Old, 1.27 | New, 1.27 |
+|---|---:|---:|---:|
+| Compile four documents | 230.3 µs | 145.4 µs | 125.0 µs |
+| Compile, allocations | 4,253 | 2,203 | 1,837 |
+| Build one entity | 1,102 ns | 1,033 ns | 1,088 ns |
+| Batch tick | 25.23 ns | 24.61 ns | 24.29 ns |
+| Batch tick, plan | 18.14 ns | 18.20 ns | 18.11 ns |
+| Deep tick (24 levels) | 187.5 ns | 129.6 ns | 135.8 ns |
+| Lua leaf tick | 534.1 ns | 496.3 ns | 513.5 ns |
+
+Compilation improved clearly, mostly from the toolchain and partly from the
+new decoder. Batch and per-entity construction differences were not
+significant. The plan's advantage on the batch is unchanged. Deep native trees
+gained from the toolchain, though that row has varied widely between runs.
+
 ## Downstream experiment
 
 TestMobScale uses 100 players, 836 existing and 12,000 added mobs, 40 warm-up
