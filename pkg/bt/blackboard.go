@@ -225,9 +225,10 @@ func (key Key[T]) Declaration() MemoryKeyDeclaration {
 	}
 }
 
-// Get reads a typed key from blackboard's shared memory. If the key is unset
-// and key declares a default value, the default value and true are returned.
-func Get[B any, T BlackboardScalar](blackboard *Blackboard[B], key Key[T]) (T, bool) {
+// Get reads a typed key from the blackboard's shared memory. If the key is
+// unset and key declares a default value, the default value and true are
+// returned.
+func (blackboard *Blackboard[B]) Get[T BlackboardScalar](key Key[T]) (T, bool) {
 	var zero T
 	if blackboard != nil && blackboard.shared != nil {
 		if stored, ok := blackboard.shared.Get(key.name); ok {
@@ -242,20 +243,35 @@ func Get[B any, T BlackboardScalar](blackboard *Blackboard[B], key Key[T]) (T, b
 	return zero, false
 }
 
-// Set writes a typed key into blackboard's shared memory.
-func Set[B any, T BlackboardScalar](blackboard *Blackboard[B], key Key[T], value T) {
+// Set writes a typed key into the blackboard's shared memory.
+func (blackboard *Blackboard[B]) Set[T BlackboardScalar](key Key[T], value T) {
 	if blackboard == nil {
 		return
 	}
 	blackboard.SetSharedValue(key.name, encodeScalarMemoryValue(value))
 }
 
-// Clear removes a typed key from blackboard's shared memory.
-func Clear[B any, T BlackboardScalar](blackboard *Blackboard[B], key Key[T]) {
+// Clear removes a typed key from the blackboard's shared memory.
+func (blackboard *Blackboard[B]) Clear[T BlackboardScalar](key Key[T]) {
 	if blackboard == nil {
 		return
 	}
 	blackboard.ClearSharedValue(key.name)
+}
+
+// Get is the function form of Blackboard.Get.
+func Get[B any, T BlackboardScalar](blackboard *Blackboard[B], key Key[T]) (T, bool) {
+	return blackboard.Get(key)
+}
+
+// Set is the function form of Blackboard.Set.
+func Set[B any, T BlackboardScalar](blackboard *Blackboard[B], key Key[T], value T) {
+	blackboard.Set(key, value)
+}
+
+// Clear is the function form of Blackboard.Clear.
+func Clear[B any, T BlackboardScalar](blackboard *Blackboard[B], key Key[T]) {
+	blackboard.Clear(key)
 }
 
 func memoryValueTypeFor[T BlackboardScalar](sample T) MemoryValueType {

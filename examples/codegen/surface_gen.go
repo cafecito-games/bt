@@ -685,7 +685,7 @@ func RegisterSurfaceEnums[B, E, P any](registry *bt.Registry[B, E, P]) error {
 func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSession[Squad, *World]) *Actions) {
 	groupSlot := bridge.AllocGroupSlot()
 	resolveGroup := func(session *bt.LuaSession[Squad, *World]) *Actions {
-		return bt.SessionGroup(session, groupSlot, resolve)
+		return session.Group(groupSlot, resolve)
 	}
 	bridge.Action("boost", bt.LuaActionDoc{
 		Name: "boost",
@@ -785,7 +785,7 @@ func RegisterActions(bridge *bt.LuaBridge[Squad, *World], resolve func(*bt.LuaSe
 func RegisterFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Fields) {
 	groupSlot := bridge.AllocGroupSlot()
 	resolveGroup := func(session *bt.LuaSession[B, E]) *Fields {
-		return bt.SessionGroup(session, groupSlot, resolve)
+		return session.Group(groupSlot, resolve)
 	}
 	bridge.Field("self", bt.LuaFieldDoc{Name: "self", Type: "table", Nullable: false, Description: "Self is the acting entity's own snapshot, read without a call.", Class: "SelfSnapshot", Fields: selfSnapshotFields}, selfSnapshotHandleType.New((*SelfSnapshot)(nil)),
 		func(session *bt.LuaSession[B, E]) luascript.Value {
@@ -804,7 +804,7 @@ func RegisterFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSe
 func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Queries) {
 	groupSlot := bridge.AllocGroupSlot()
 	resolveGroup := func(session *bt.LuaSession[B, E]) *Queries {
-		return bt.SessionGroup(session, groupSlot, resolve)
+		return session.Group(groupSlot, resolve)
 	}
 	bridge.Query("distance", bt.LuaFunctionDoc{
 		Name: "distance",
@@ -834,7 +834,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Description: "GapTo reports the distance to a record a leaf already holds, so a leaf can pass an entity straight back instead of carrying its reference around. Wrapping the parameter in bt.Handle asks for a record this host produced, so a leaf cannot describe an entity it never saw by writing a table.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			arg0, err := bt.HandleArg[Observed](call, 0, "bt.Observed")
+			arg0, err := call.HandleArg[Observed](0, "bt.Observed")
 			if err != nil {
 				return luascript.Nil(), err
 			}
@@ -924,7 +924,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 func RegisterSquadFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *SquadFields) {
 	groupSlot := bridge.AllocGroupSlot()
 	resolveGroup := func(session *bt.LuaSession[B, E]) *SquadFields {
-		return bt.SessionGroup(session, groupSlot, resolve)
+		return session.Group(groupSlot, resolve)
 	}
 	bridge.BlackboardField("leader_ref", bt.LuaFieldDoc{Name: "leader_ref", Type: "string", Nullable: false, Description: "LeaderRef is the entity the squad is currently rallying to."}, luascript.String(""),
 		func(session *bt.LuaSession[B, E]) luascript.Value {
@@ -938,7 +938,7 @@ func RegisterSquadFields[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.
 func RegisterSquadMethods[E any](bridge *bt.LuaBridge[Squad, E], resolve func(*bt.LuaSession[Squad, E]) *SquadMethods) {
 	groupSlot := bridge.AllocGroupSlot()
 	resolveGroup := func(session *bt.LuaSession[Squad, E]) *SquadMethods {
-		return bt.SessionGroup(session, groupSlot, resolve)
+		return session.Group(groupSlot, resolve)
 	}
 	bridge.BlackboardMethod("raise_alert", true, bt.LuaFunctionDoc{
 		Name:        "blackboard.raise_alert",

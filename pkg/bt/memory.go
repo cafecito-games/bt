@@ -149,6 +149,7 @@ type memoryTypeSpec struct {
 	allowsStaticDefault bool
 	description         string
 	validateDefault     func(value *MemoryValue) error
+	normalizeDefault    func(value *MemoryValue) (*MemoryValue, error)
 }
 
 // MemoryValue holds one typed value stored in host-owned script memory or
@@ -300,6 +301,16 @@ type compiledMemorySchema struct {
 	keys        map[string]MemoryKeyDeclaration
 	orderedKeys []string
 	maxKeys     int
+	// declaredDefaults keeps the JSON form of defaults a codec normalized, so
+	// published declarations still serialize and recompile.
+	declaredDefaults map[string]*MemoryValue
+}
+
+func (schema *compiledMemorySchema) declaredDefault(key string) *MemoryValue {
+	if declared, normalized := schema.declaredDefaults[key]; normalized {
+		return declared.Clone()
+	}
+	return schema.keys[key].Default.Clone()
 }
 
 func compileMemorySchema(
@@ -321,6 +332,7 @@ func compileMemorySchema(
 	}
 	keys := make(map[string]MemoryKeyDeclaration, len(declarations))
 	orderedKeys := make([]string, 0, len(declarations))
+	var declaredDefaults map[string]*MemoryValue
 	for _, declaration := range declarations {
 		if !memoryKeyNameRegex.MatchString(declaration.Name) {
 			return nil, &MemoryDeclarationError{
@@ -362,6 +374,12 @@ func compileMemorySchema(
 				return nil, err
 			}
 			normalizedDefault = resolved
+			if customSpec.normalizeDefault != nil {
+				if declaredDefaults == nil {
+					declaredDefaults = make(map[string]*MemoryValue)
+				}
+				declaredDefaults[declaration.Name] = declaration.Default.Clone()
+			}
 		}
 		keys[declaration.Name] = MemoryKeyDeclaration{
 			Name:    declaration.Name,
@@ -372,9 +390,10 @@ func compileMemorySchema(
 	}
 	slices.Sort(orderedKeys)
 	return &compiledMemorySchema{
-		keys:        keys,
-		orderedKeys: orderedKeys,
-		maxKeys:     maxKeys,
+		keys:             keys,
+		orderedKeys:      orderedKeys,
+		maxKeys:          maxKeys,
+		declaredDefaults: declaredDefaults,
 	}, nil
 }
 
@@ -396,17 +415,22 @@ func validateAndNormalizeStaticDefault(
 				Reason: fmt.Sprintf("%s memory keys cannot declare a static default value", declaredType),
 			}
 		}
-		if customSpec.validateDefault != nil {
-			if err := customSpec.validateDefault(defaultValue); err != nil {
-				return nil, &MemoryDeclarationError{
-					Scope:  scope,
-					Source: source,
-					Key:    keyName,
-					Reason: err.Error(),
-				}
+		normalized := defaultValue.Clone()
+		var err error
+		if customSpec.normalizeDefault != nil {
+			normalized, err = customSpec.normalizeDefault(defaultValue)
+		} else if customSpec.validateDefault != nil {
+			err = customSpec.validateDefault(defaultValue)
+		}
+		if err != nil {
+			return nil, &MemoryDeclarationError{
+				Scope:  scope,
+				Source: source,
+				Key:    keyName,
+				Reason: err.Error(),
 			}
 		}
-		return defaultValue.Clone(), nil
+		return normalized, nil
 	}
 
 	switch declaredType {

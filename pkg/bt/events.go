@@ -453,7 +453,7 @@ func (bridge *LuaBridge[B, E]) WithEventSink(sink func(env E, event Event)) *Lua
 			if !ok {
 				return luascript.Bool(false), nil
 			}
-			stageValueIntent(&session.intents, Event{Name: name, Payload: payload}, sink)
+			session.intents.stageValue(Event{Name: name, Payload: payload}, sink)
 			return luascript.Bool(true), nil
 		},
 	}
@@ -490,7 +490,7 @@ func (bridge *LuaBridge[B, E]) WithEventViewSink(sink func(env E, event EventVie
 			if !ok {
 				return luascript.Bool(false), nil
 			}
-			stageValueIntent(&session.intents, EventView{Name: name, Payload: payload}, sink)
+			session.intents.stageValue(EventView{Name: name, Payload: payload}, sink)
 			return luascript.Bool(true), nil
 		},
 	}

@@ -719,9 +719,10 @@ Choose the declaration source that matches your host.
 
 The [codegen tests](../examples/codegen/luaprofile_test.go) check the real
 embedded leaves and introduce mistakes in memory. The [swarm tests](../examples/swarm/luaprofile_test.go)
-exercise a custom memory codec and an overlay. A codec can implement
-`bt.LuaTypeNamer` to publish a concrete Lua type. Opaque values remain
-dynamic, and the host still validates actual values at runtime.
+exercise a custom memory codec and an overlay. Register a codec with
+`bridge.RegisterMemoryCodec`, and set `LuaType` on its `bt.MemoryCodec` to
+publish a concrete Lua type. Opaque values remain dynamic, and the host still
+validates actual values at runtime.
 
 ## Step 8 — Guard it in CI
 

@@ -66,7 +66,7 @@ func main() {
 	registry := bt.NewRegistry[GuardBlackboard, *WorldEnv, GuardParams]().
 		MustRegisterNode(&PatrolNode{}).
 		SetLuaBridge(bridge)
-	if err := registry.RegisterInt32Binding("fleeHP", func(params GuardParams) int32 {
+	if err := registry.RegisterBinding("fleeHP", func(params GuardParams) int32 {
 		return params.FleeHP
 	}); err != nil {
 		log.Fatal(err)

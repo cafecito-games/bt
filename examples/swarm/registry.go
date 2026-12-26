@@ -28,7 +28,7 @@ func NewBridge() (*bt.LuaBridge[Town, *World], error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := bridge.RegisterMemoryType(stanceCodec{}); err != nil {
+	if err := bridge.RegisterMemoryCodec(stanceCodec()); err != nil {
 		return nil, err
 	}
 	RegisterFields(bridge, NewFields)
@@ -97,12 +97,12 @@ func registerNodes(registry *bt.Registry[Town, *World, EntityParams]) error {
 // registerBindings declares how a tree document resolves a node parameter or an
 // optional subtree from the entity's own build-time parameters.
 func registerBindings(registry *bt.Registry[Town, *World, EntityParams]) error {
-	if err := registry.RegisterInt32Binding("vigilance", func(params EntityParams) int32 {
+	if err := registry.RegisterBinding("vigilance", func(params EntityParams) int32 {
 		return params.Vigilance
 	}); err != nil {
 		return err
 	}
-	if err := registry.RegisterInt32Binding("patrolLength", func(params EntityParams) int32 {
+	if err := registry.RegisterBinding("patrolLength", func(params EntityParams) int32 {
 		return params.PatrolLength
 	}); err != nil {
 		return err

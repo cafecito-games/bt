@@ -418,7 +418,7 @@ func TestEmitPoolsHandlesCachesFieldDocsAndHandlesGroupReceivers(t *testing.T) {
 	assert.Contains(t, source, "func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Queries)")
 	assert.Contains(t, source, "func RegisterMixed[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaSession[B, E]) *Mixed)")
 	assert.Equal(t, 2, strings.Count(source, "groupSlot := bridge.AllocGroupSlot()"))
-	assert.Equal(t, 2, strings.Count(source, "bt.SessionGroup(session, groupSlot, resolve)"))
+	assert.Equal(t, 2, strings.Count(source, "session.Group(groupSlot, resolve)"))
 
 	// Record handles are pooled through session.NewHandle and call.NewHandle.
 	assert.Contains(t, source, "return session.NewHandle(itemListHandleType, result), nil")

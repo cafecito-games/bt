@@ -210,13 +210,9 @@ func (session *LuaSession[B, E]) NewHandle(handleType *luascript.HandleType, val
 	return handleType.New(value)
 }
 
-// SessionGroup returns the cached surface group for slot on session, calling
-// resolve once per leaf invocation when the slot is still empty.
-func SessionGroup[B, E, G any](
-	session *LuaSession[B, E],
-	slot int,
-	resolve func(*LuaSession[B, E]) G,
-) G {
+// Group returns the cached surface group for slot on session, calling resolve
+// once per leaf invocation when the slot is still empty.
+func (session *LuaSession[B, E]) Group[G any](slot int, resolve func(*LuaSession[B, E]) G) G {
 	if session != nil && slot >= 0 && slot < len(session.cachedGroups) {
 		if cached, ok := session.cachedGroups[slot].(G); ok {
 			return cached
@@ -227,6 +223,15 @@ func SessionGroup[B, E, G any](
 		return value
 	}
 	return resolve(session)
+}
+
+// SessionGroup is the function form of LuaSession.Group.
+func SessionGroup[B, E, G any](
+	session *LuaSession[B, E],
+	slot int,
+	resolve func(*LuaSession[B, E]) G,
+) G {
+	return session.Group(slot, resolve)
 }
 
 // StageIntent buffers a side-effect callback against E. Staged intents run in
@@ -576,12 +581,16 @@ func (bridge *LuaBridge[B, E]) memoryTypeSpecs() map[MemoryValueType]memoryTypeS
 	}
 	specs := make(map[MemoryValueType]memoryTypeSpec, len(bridge.customMemoryTypes))
 	for valueType, codec := range bridge.customMemoryTypes {
-		specs[valueType] = memoryTypeSpec{
+		spec := memoryTypeSpec{
 			valueType:           valueType,
 			allowsStaticDefault: codec.AllowsStaticDefault(),
 			description:         codec.Description(),
 			validateDefault:     codec.ValidateDefault,
 		}
+		if normalizer, normalizes := codec.(memoryDefaultNormalizer); normalizes {
+			spec.normalizeDefault = normalizer.normalizeDefault
+		}
+		specs[valueType] = spec
 	}
 	return specs
 }

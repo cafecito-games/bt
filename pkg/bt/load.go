@@ -849,10 +849,10 @@ func (compiled *compiledNode[B, E, P]) buildNode(
 	instance := reflect.New(compiled.registration.goType)
 	fields := instance.Elem()
 	for _, literal := range compiled.literals {
-		fields.Field(literal.index).Set(literal.value)
+		setParamField(fields.Field(literal.index), literal.value)
 	}
 	for _, bind := range compiled.binds {
-		fields.Field(bind.index).Set(bind.resolver.resolve(params))
+		setParamField(fields.Field(bind.index), bind.resolver.resolve(params))
 	}
 
 	switch compiled.registration.shape {
@@ -900,6 +900,15 @@ func (compiled *compiledNode[B, E, P]) buildNode(
 		return &tracedNode[B, E]{path: compiled.nodePath, hook: hook, child: node}, true, nil
 	}
 	return node, true, nil
+}
+
+// setParamField assigns a value whose kind the compiler already matched to the
+// field. A named type on either side still needs an explicit conversion.
+func setParamField(field reflect.Value, value reflect.Value) {
+	if value.Type() != field.Type() {
+		value = value.Convert(field.Type())
+	}
+	field.Set(value)
 }
 
 func (compiled *compiledNode[B, E, P]) buildLuaLeafNode(

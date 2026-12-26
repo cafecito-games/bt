@@ -358,7 +358,7 @@ func (set *TreeSet[B, E, P]) SharedBlackboardKeys(name string) ([]MemoryKeyDecla
 		declarations = append(declarations, MemoryKeyDeclaration{
 			Name:    declaration.Name,
 			Type:    declaration.Type,
-			Default: declaration.Default.Clone(),
+			Default: tree.sharedMemorySchema.declaredDefault(key),
 		})
 	}
 	return declarations, nil
