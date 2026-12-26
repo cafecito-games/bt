@@ -228,6 +228,14 @@ borrowed data synchronously. See the [measurements and tradeoffs](docs/native-pe
 before opting in. Building takes longer, and short and wide traversals can
 be slower.
 
+### Profiling by tree and leaf
+
+Build with `set.BuildProfiled(ctx, name, params)` to label CPU samples with
+`bt_tree`, `bt_node` and `bt_type`, then group them with
+`go tool pprof -tagroot=bt_type`. If a leaf panics, Go prints the same labels
+in the traceback. Labels add a small cost per leaf, so keep `Build` for normal
+running.
+
 ## Lua leaves
 
 A leaf is a `.lua` file plus a JSON manifest declaring its type, parameters, and

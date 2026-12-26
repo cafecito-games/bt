@@ -393,7 +393,9 @@ func (set *TreeSet[B, E, P]) BuildTraced(name string, params P, hook TraceHook[B
 	if hook == nil {
 		return nil, ErrNilTraceHook
 	}
-	return set.build(name, params, hook)
+	return set.build(name, params, func(compiled *compiledNode[B, E, P], node Node[B, E]) Node[B, E] {
+		return &tracedNode[B, E]{path: compiled.nodePath, hook: hook, child: node}
+	})
 }
 
 func (set *TreeSet[B, E, P]) lookup(name string) (*compiledTree[B, E, P], error) {
@@ -404,12 +406,12 @@ func (set *TreeSet[B, E, P]) lookup(name string) (*compiledTree[B, E, P], error)
 	return tree, nil
 }
 
-func (set *TreeSet[B, E, P]) build(name string, params P, hook TraceHook[B, E]) (Node[B, E], error) {
+func (set *TreeSet[B, E, P]) build(name string, params P, decorate nodeDecorator[B, E, P]) (Node[B, E], error) {
 	tree, err := set.lookup(name)
 	if err != nil {
 		return nil, err
 	}
-	root, included, err := tree.root.buildNode(set.registry, params, hook, tree.sharedMemorySchema)
+	root, included, err := tree.root.buildNode(set.registry, params, decorate, tree.sharedMemorySchema)
 	if err != nil {
 		return nil, err
 	}
