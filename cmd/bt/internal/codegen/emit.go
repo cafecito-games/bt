@@ -324,7 +324,7 @@ func emitGroup(buffer *bytes.Buffer, group Group, helpers map[string]bool) error
 	if !group.ValueReceiver && len(group.Members) > 0 {
 		fmt.Fprintf(buffer, "\tgroupSlot := bridge.AllocGroupSlot()\n")
 		fmt.Fprintf(buffer, "\tresolveGroup := func(session *bt.LuaSession[%s, %s]) %s {\n", blackboard, environment, groupType)
-		fmt.Fprintf(buffer, "\t\treturn bt.SessionGroup(session, groupSlot, resolve)\n")
+		fmt.Fprintf(buffer, "\t\treturn session.Group(groupSlot, resolve)\n")
 		fmt.Fprintf(buffer, "\t}\n")
 		resolver = "resolveGroup"
 	}
@@ -432,7 +432,7 @@ func emitMember(buffer *bytes.Buffer, group Group, member Member, resolver strin
 			case parameter.Type.Handle:
 				// bt.Handle asks for a record this host produced, so the
 				// argument must be the handle it was projected as.
-				fmt.Fprintf(buffer, "\t\t\t%s, err := bt.HandleArg[%s](call, %d, %q)\n", local,
+				fmt.Fprintf(buffer, "\t\t\t%s, err := call.HandleArg[%s](%d, %q)\n", local,
 					parameter.Type.Record, luaIndex, "bt."+parameter.Type.Record)
 				fmt.Fprintf(buffer, "\t\t\tif err != nil {\n\t\t\t\treturn luascript.Nil(), err\n\t\t\t}\n")
 				arguments = append(arguments, fmt.Sprintf("bt.NewHandle(%s)", local))

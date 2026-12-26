@@ -728,7 +728,7 @@ func RegisterQueries[B, E any](bridge *bt.LuaBridge[B, E], resolve func(*bt.LuaS
 		Description: "GapTo reports the distance to a contact a leaf already holds, so a leaf can pass a record straight back instead of carrying its reference around. Wrapping the parameter in bt.Handle asks for a record this host produced, so a leaf cannot describe a contact it never saw by writing a table.",
 	}, luascript.Int(0),
 		func(session *bt.LuaSession[B, E], call *bt.HostCall) (luascript.Value, error) {
-			arg0, err := bt.HandleArg[Contact](call, 0, "bt.Contact")
+			arg0, err := call.HandleArg[Contact](0, "bt.Contact")
 			if err != nil {
 				return luascript.Nil(), err
 			}

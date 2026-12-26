@@ -42,14 +42,8 @@ type nodeRegistration struct {
 }
 
 type bindingResolver[P any] struct {
-	kind     ParamKind
-	resolve  func(params P) reflect.Value
-	int32Fn  func(params P) int32
-	int64Fn  func(params P) int64
-	float32  func(params P) float32
-	float64  func(params P) float64
-	boolFn   func(params P) bool
-	stringFn func(params P) string
+	kind    ParamKind
+	resolve func(params P) reflect.Value
 }
 
 type compiledEnum struct {
@@ -124,82 +118,55 @@ func (registry *Registry[B, E, P]) RegisterNodeNamed(name string, prototype Node
 	return nil
 }
 
-// RegisterInt32Binding registers a named int32 build-time parameter binding.
+// BindingValue is the set of types a build-time parameter binding may resolve
+// to. A named type binds as its underlying scalar kind.
+type BindingValue interface {
+	~int32 | ~int64 | ~float32 | ~float64 | ~bool | ~string
+}
+
+// RegisterBinding registers a named build-time parameter binding. The value
+// type resolver returns decides which parameter kind the binding satisfies, so
+// a mismatch with the node or leaf parameter still fails at compile time.
+func (registry *Registry[B, E, P]) RegisterBinding[T BindingValue](name string, resolver func(params P) T) error {
+	if err := registry.validateBindingRegistration(name, resolver == nil); err != nil {
+		return err
+	}
+	kind, _ := paramKindOf(reflect.TypeFor[T]())
+	registry.bindings[name] = bindingResolver[P]{
+		kind:    kind,
+		resolve: func(params P) reflect.Value { return reflect.ValueOf(resolver(params)) },
+	}
+	return nil
+}
+
+// RegisterInt32Binding is RegisterBinding for a resolver returning int32.
 func (registry *Registry[B, E, P]) RegisterInt32Binding(name string, resolver func(params P) int32) error {
-	if err := registry.validateBindingRegistration(name, resolver == nil); err != nil {
-		return err
-	}
-	registry.bindings[name] = bindingResolver[P]{
-		kind:    ParamKindInt32,
-		int32Fn: resolver,
-		resolve: func(params P) reflect.Value { return reflect.ValueOf(resolver(params)) },
-	}
-	return nil
+	return registry.RegisterBinding(name, resolver)
 }
 
-// RegisterInt64Binding registers a named int64 build-time parameter binding.
+// RegisterInt64Binding is RegisterBinding for a resolver returning int64.
 func (registry *Registry[B, E, P]) RegisterInt64Binding(name string, resolver func(params P) int64) error {
-	if err := registry.validateBindingRegistration(name, resolver == nil); err != nil {
-		return err
-	}
-	registry.bindings[name] = bindingResolver[P]{
-		kind:    ParamKindInt64,
-		int64Fn: resolver,
-		resolve: func(params P) reflect.Value { return reflect.ValueOf(resolver(params)) },
-	}
-	return nil
+	return registry.RegisterBinding(name, resolver)
 }
 
-// RegisterFloat32Binding registers a named float32 build-time parameter binding.
+// RegisterFloat32Binding is RegisterBinding for a resolver returning float32.
 func (registry *Registry[B, E, P]) RegisterFloat32Binding(name string, resolver func(params P) float32) error {
-	if err := registry.validateBindingRegistration(name, resolver == nil); err != nil {
-		return err
-	}
-	registry.bindings[name] = bindingResolver[P]{
-		kind:    ParamKindFloat32,
-		float32: resolver,
-		resolve: func(params P) reflect.Value { return reflect.ValueOf(resolver(params)) },
-	}
-	return nil
+	return registry.RegisterBinding(name, resolver)
 }
 
-// RegisterFloat64Binding registers a named float64 build-time parameter binding.
+// RegisterFloat64Binding is RegisterBinding for a resolver returning float64.
 func (registry *Registry[B, E, P]) RegisterFloat64Binding(name string, resolver func(params P) float64) error {
-	if err := registry.validateBindingRegistration(name, resolver == nil); err != nil {
-		return err
-	}
-	registry.bindings[name] = bindingResolver[P]{
-		kind:    ParamKindFloat64,
-		float64: resolver,
-		resolve: func(params P) reflect.Value { return reflect.ValueOf(resolver(params)) },
-	}
-	return nil
+	return registry.RegisterBinding(name, resolver)
 }
 
-// RegisterBoolBinding registers a named bool build-time parameter binding.
+// RegisterBoolBinding is RegisterBinding for a resolver returning bool.
 func (registry *Registry[B, E, P]) RegisterBoolBinding(name string, resolver func(params P) bool) error {
-	if err := registry.validateBindingRegistration(name, resolver == nil); err != nil {
-		return err
-	}
-	registry.bindings[name] = bindingResolver[P]{
-		kind:    ParamKindBool,
-		boolFn:  resolver,
-		resolve: func(params P) reflect.Value { return reflect.ValueOf(resolver(params)) },
-	}
-	return nil
+	return registry.RegisterBinding(name, resolver)
 }
 
-// RegisterStringBinding registers a named string build-time parameter binding.
+// RegisterStringBinding is RegisterBinding for a resolver returning string.
 func (registry *Registry[B, E, P]) RegisterStringBinding(name string, resolver func(params P) string) error {
-	if err := registry.validateBindingRegistration(name, resolver == nil); err != nil {
-		return err
-	}
-	registry.bindings[name] = bindingResolver[P]{
-		kind:     ParamKindString,
-		stringFn: resolver,
-		resolve:  func(params P) reflect.Value { return reflect.ValueOf(resolver(params)) },
-	}
-	return nil
+	return registry.RegisterBinding(name, resolver)
 }
 
 func (registry *Registry[B, E, P]) validateBindingRegistration(name string, isNil bool) error {

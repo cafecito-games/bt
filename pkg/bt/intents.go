@@ -58,7 +58,7 @@ func (buf *intentBuffer[E]) stageFunc(apply func(env E)) {
 	})
 }
 
-func stageValueIntent[E, T any](buf *intentBuffer[E], value T, apply func(env E, value T)) {
+func (buf *intentBuffer[E]) stageValue[T any](value T, apply func(env E, value T)) {
 	var target *valueIntentQueue[E, T]
 	queueIdx := -1
 	for index, queue := range buf.typedQueues {
@@ -134,18 +134,23 @@ func (intents Intents[E]) Do(apply func(env E)) {
 	intents.buf.stageFunc(apply)
 }
 
-// StageValue stages a value-typed mutation to run against the host environment
-// if, and only if, the calling leaf returns Running or Success.
+// DoWith stages a value-typed mutation to run against the host environment if,
+// and only if, the calling leaf returns Running or Success.
 //
 // Passing action parameters through value with a non-capturing apply function
 // avoids per-call closure heap allocations on hot paths while preserving exact
-// FIFO commit order alongside Intents.Do and full rollback on Failure or fault.
-// StageValue is a no-op when intents is the zero value or apply is nil.
-func StageValue[E, T any](intents Intents[E], value T, apply func(env E, value T)) {
+// FIFO commit order alongside Do and full rollback on Failure or fault.
+// DoWith is a no-op when intents is the zero value or apply is nil.
+func (intents Intents[E]) DoWith[T any](value T, apply func(env E, value T)) {
 	if intents.buf == nil || apply == nil {
 		return
 	}
-	stageValueIntent(intents.buf, value, apply)
+	intents.buf.stageValue(value, apply)
+}
+
+// StageValue is the function form of Intents.DoWith.
+func StageValue[E, T any](intents Intents[E], value T, apply func(env E, value T)) {
+	intents.DoWith(value, apply)
 }
 
 // Read runs inspect against the host environment now, so an action can decide
@@ -265,7 +270,7 @@ func SessionBlackboardWriter[B, E any](session *LuaSession[B, E]) BlackboardWrit
 // A nil argument yields a nil record and no error, because a record a host call
 // returns is itself nullable: ctx.gap_to(ctx.observe()) has to stay legal when
 // observe() finds nothing. Callers that require a value check for nil.
-func HandleArg[T any](call *HostCall, index int, typeName string) (*T, error) {
+func (call *HostCall) HandleArg[T any](index int, typeName string) (*T, error) {
 	if call == nil {
 		return nil, fmt.Errorf("bt: argument %d: no host call", index+1)
 	}
@@ -281,6 +286,11 @@ func HandleArg[T any](call *HostCall, index int, typeName string) (*T, error) {
 		return nil, fmt.Errorf("bt: argument %d is not a %s", index+1, typeName)
 	}
 	return typed, nil
+}
+
+// HandleArg is the function form of HostCall.HandleArg.
+func HandleArg[T any](call *HostCall, index int, typeName string) (*T, error) {
+	return call.HandleArg[T](index, typeName)
 }
 
 // Handle marks a record parameter a leaf must pass back as a value this host
