@@ -12,7 +12,7 @@ blackboard, and one deterministic tick loop.
 [![Go Reference](https://pkg.go.dev/badge/github.com/cafecito-games/bt.svg)](https://pkg.go.dev/github.com/cafecito-games/bt/pkg/bt)
 [![Go Report Card](https://goreportcard.com/badge/github.com/cafecito-games/bt)](https://goreportcard.com/report/github.com/cafecito-games/bt)
 [![PR Checks](https://github.com/cafecito-games/bt/actions/workflows/pr-checks.yml/badge.svg)](https://github.com/cafecito-games/bt/actions/workflows/pr-checks.yml)
-[![Go 1.26](https://img.shields.io/badge/go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/dl/)
+[![Go 1.27](https://img.shields.io/badge/go-1.27-00ADD8?logo=go&logoColor=white)](https://go.dev/dl/)
 [![MIT License](https://img.shields.io/badge/license-MIT-7C5CFF)](LICENSE)
 
 </div>
@@ -300,7 +300,7 @@ tree keeps ticking.
 
 ### Editor tooling
 
-Start with [sentry](examples/sentry). From the repository root with Go 1.26+,
+Start with [sentry](examples/sentry). From the repository root with Go 1.27+,
 check the tree and its Lua leaves, then run the two behavior scenarios.
 
 ```sh
@@ -553,7 +553,7 @@ happens when it does not.
 
 ## Development
 
-Requires Go 1.26+, [Task](https://taskfile.dev), and `golangci-lint` v2.
+Requires Go 1.27+, [Task](https://taskfile.dev), and `golangci-lint` v2.
 
 ```sh
 task ci          # format check, tidy check, vet, lint, race tests, CGO-disabled build

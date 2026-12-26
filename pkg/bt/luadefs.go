@@ -521,9 +521,9 @@ func collapseWhitespace(text string) string {
 
 // cutLast splits text at the final occurrence of separator.
 func cutLast(text string, separator string) (before string, found bool, after string) {
-	index := strings.LastIndex(text, separator)
-	if index < 0 {
+	before, after, ok := strings.CutLast(text, separator)
+	if !ok {
 		return "", false, text
 	}
-	return text[:index], true, text[index+len(separator):]
+	return before, true, after
 }

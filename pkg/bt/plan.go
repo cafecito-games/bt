@@ -3,7 +3,10 @@
 
 package bt
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // Instructions use non-negative indices. Negative destinations return the
 // encoded status. Running always stops the tick, even inside a decorator.
@@ -129,13 +132,13 @@ func countApprovedLeaves[B, E any](n Node[B, E], approve func(Node[B, E]) bool, 
 func (p *program[B, E]) emit(n Node[B, E], yes, no, invalid int16) int16 {
 	switch v := n.(type) {
 	case *Sequence[B, E]:
-		for i := len(v.Children) - 1; i >= 0; i-- {
-			yes = p.emit(v.Children[i], yes, no, yes)
+		for _, child := range slices.Backward(v.Children) {
+			yes = p.emit(child, yes, no, yes)
 		}
 		return yes
 	case *Selector[B, E]:
-		for i := len(v.Children) - 1; i >= 0; i-- {
-			no = p.emit(v.Children[i], yes, no, no)
+		for _, child := range slices.Backward(v.Children) {
+			no = p.emit(child, yes, no, no)
 		}
 		return no
 	case *Not[B, E]:

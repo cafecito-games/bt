@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
+	"slices"
 
 	"github.com/cafecito-games/bt/pkg/bt"
 )
@@ -336,8 +337,8 @@ func startProfiling(cpuProfilePath, tracePath string) (func(), error) {
 	stop := func() {
 		// Unwind in reverse, so each profiler stops before the file it writes
 		// into is closed.
-		for index := len(stops) - 1; index >= 0; index-- {
-			stops[index]()
+		for _, stop := range slices.Backward(stops) {
+			stop()
 		}
 	}
 

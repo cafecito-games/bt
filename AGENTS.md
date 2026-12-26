@@ -9,7 +9,7 @@
 
 ## Build, Test, and Development Commands
 
-Use Go 1.26 or later, Task, and golangci-lint v2. Run these commands from the repository root.
+Use Go 1.27 or later, Task, and golangci-lint v2. Run these commands from the repository root.
 
 - `task ci` runs formatting checks, module tidiness, vet, lint, race tests, and a CGO-disabled build.
 - `task build` compiles all packages with `CGO_ENABLED=0`.
