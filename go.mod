@@ -1,6 +1,6 @@
 module github.com/cafecito-games/bt
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/cafecito-games/luascript v0.9.1

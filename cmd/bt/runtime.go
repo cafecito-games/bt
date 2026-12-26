@@ -262,104 +262,79 @@ func classifyDiagnostic(err error) diagnostic {
 	if err == nil {
 		return diagnostic{}
 	}
-	var decodeErr *bt.DocumentDecodeError
-	if errors.As(err, &decodeErr) {
+	if decodeErr, ok := errors.AsType[*bt.DocumentDecodeError](err); ok {
 		return diagnostic{Code: "document_decode", Source: decodeErr.Source, Message: decodeErr.Error()}
 	}
-	var nullErr *bt.NullValueError
-	if errors.As(err, &nullErr) {
+	if nullErr, ok := errors.AsType[*bt.NullValueError](err); ok {
 		return diagnostic{Code: "null_value", Source: nullErr.Source, Path: nullErr.Path, Message: nullErr.Error()}
 	}
-	var emptyStrErr *bt.EmptyStringError
-	if errors.As(err, &emptyStrErr) {
+	if emptyStrErr, ok := errors.AsType[*bt.EmptyStringError](err); ok {
 		return diagnostic{Code: "empty_string", Source: emptyStrErr.Source, Path: emptyStrErr.Path, Message: emptyStrErr.Error()}
 	}
-	var dupKeyErr *bt.DuplicateKeyError
-	if errors.As(err, &dupKeyErr) {
+	if dupKeyErr, ok := errors.AsType[*bt.DuplicateKeyError](err); ok {
 		return diagnostic{Code: "duplicate_key", Source: dupKeyErr.Source, Path: dupKeyErr.Path, Message: dupKeyErr.Error()}
 	}
-	var versionErr *bt.SchemaVersionError
-	if errors.As(err, &versionErr) {
+	if versionErr, ok := errors.AsType[*bt.SchemaVersionError](err); ok {
 		return diagnostic{Code: "schema_version", Source: versionErr.Source, Message: versionErr.Error()}
 	}
-	var missingDocErr *bt.MissingDocumentFieldError
-	if errors.As(err, &missingDocErr) {
+	if missingDocErr, ok := errors.AsType[*bt.MissingDocumentFieldError](err); ok {
 		return diagnostic{Code: "missing_document_field", Source: missingDocErr.Source, Path: missingDocErr.Field, Message: missingDocErr.Error()}
 	}
-	var dupTreeErr *bt.DuplicateTreeNameError
-	if errors.As(err, &dupTreeErr) {
+	if dupTreeErr, ok := errors.AsType[*bt.DuplicateTreeNameError](err); ok {
 		return diagnostic{Code: "duplicate_tree_name", Source: dupTreeErr.Second, Message: dupTreeErr.Error()}
 	}
-	var unknownNodeErr *bt.UnknownNodeTypeError
-	if errors.As(err, &unknownNodeErr) {
+	if unknownNodeErr, ok := errors.AsType[*bt.UnknownNodeTypeError](err); ok {
 		return diagnostic{Code: "unknown_node_type", Source: unknownNodeErr.Source, Path: unknownNodeErr.Path, Message: unknownNodeErr.Error()}
 	}
-	var missingNodeErr *bt.MissingNodeTypeError
-	if errors.As(err, &missingNodeErr) {
+	if missingNodeErr, ok := errors.AsType[*bt.MissingNodeTypeError](err); ok {
 		return diagnostic{Code: "missing_node_type", Source: missingNodeErr.Source, Path: missingNodeErr.Path, Message: missingNodeErr.Error()}
 	}
-	var unknownParamErr *bt.UnknownParamError
-	if errors.As(err, &unknownParamErr) {
+	if unknownParamErr, ok := errors.AsType[*bt.UnknownParamError](err); ok {
 		return diagnostic{Code: "unknown_param", Source: unknownParamErr.Source, Path: unknownParamErr.Path, Message: unknownParamErr.Error()}
 	}
-	var missingParamErr *bt.MissingParamError
-	if errors.As(err, &missingParamErr) {
+	if missingParamErr, ok := errors.AsType[*bt.MissingParamError](err); ok {
 		return diagnostic{Code: "missing_param", Source: missingParamErr.Source, Path: missingParamErr.Path, Message: missingParamErr.Error()}
 	}
-	var paramValErr *bt.ParamValueError
-	if errors.As(err, &paramValErr) {
+	if paramValErr, ok := errors.AsType[*bt.ParamValueError](err); ok {
 		return diagnostic{Code: "param_value", Source: paramValErr.Source, Path: paramValErr.Path, Message: paramValErr.Error()}
 	}
-	var unknownBindErr *bt.UnknownBindingError
-	if errors.As(err, &unknownBindErr) {
+	if unknownBindErr, ok := errors.AsType[*bt.UnknownBindingError](err); ok {
 		return diagnostic{Code: "unknown_binding", Source: unknownBindErr.Source, Path: unknownBindErr.Path, Message: unknownBindErr.Error()}
 	}
-	var bindTypeErr *bt.BindingTypeError
-	if errors.As(err, &bindTypeErr) {
+	if bindTypeErr, ok := errors.AsType[*bt.BindingTypeError](err); ok {
 		return diagnostic{Code: "binding_type", Source: bindTypeErr.Source, Path: bindTypeErr.Path, Message: bindTypeErr.Error()}
 	}
-	var unknownPredErr *bt.UnknownIncludePredicateError
-	if errors.As(err, &unknownPredErr) {
+	if unknownPredErr, ok := errors.AsType[*bt.UnknownIncludePredicateError](err); ok {
 		return diagnostic{Code: "unknown_include_predicate", Source: unknownPredErr.Source, Path: unknownPredErr.Path, Message: unknownPredErr.Error()}
 	}
-	var childShapeErr *bt.ChildShapeError
-	if errors.As(err, &childShapeErr) {
+	if childShapeErr, ok := errors.AsType[*bt.ChildShapeError](err); ok {
 		return diagnostic{Code: "child_shape", Source: childShapeErr.Source, Path: childShapeErr.Path, Message: childShapeErr.Error()}
 	}
-	var dupLabelErr *bt.DuplicateLabelError
-	if errors.As(err, &dupLabelErr) {
+	if dupLabelErr, ok := errors.AsType[*bt.DuplicateLabelError](err); ok {
 		return diagnostic{Code: "duplicate_label", Source: dupLabelErr.Source, Path: dupLabelErr.Second, Message: dupLabelErr.Error()}
 	}
-	var countLimitErr *bt.TreeNodeCountLimitError
-	if errors.As(err, &countLimitErr) {
+	if countLimitErr, ok := errors.AsType[*bt.TreeNodeCountLimitError](err); ok {
 		return diagnostic{Code: "node_count_limit", Source: countLimitErr.Source, Path: countLimitErr.Path, Message: countLimitErr.Error()}
 	}
-	var depthLimitErr *bt.TreeDepthLimitError
-	if errors.As(err, &depthLimitErr) {
+	if depthLimitErr, ok := errors.AsType[*bt.TreeDepthLimitError](err); ok {
 		return diagnostic{Code: "depth_limit", Source: depthLimitErr.Source, Path: depthLimitErr.Path, Message: depthLimitErr.Error()}
 	}
-	var memDeclErr *bt.MemoryDeclarationError
-	if errors.As(err, &memDeclErr) {
+	if memDeclErr, ok := errors.AsType[*bt.MemoryDeclarationError](err); ok {
 		return diagnostic{Code: "memory_declaration", Source: memDeclErr.Source, Path: memDeclErr.Key, Message: memDeclErr.Error()}
 	}
-	var luaTypeErr *bt.InvalidLuaLeafTypeError
-	if errors.As(err, &luaTypeErr) {
+	if luaTypeErr, ok := errors.AsType[*bt.InvalidLuaLeafTypeError](err); ok {
 		return diagnostic{Code: "invalid_lua_leaf_type", Source: luaTypeErr.Source, Message: luaTypeErr.Error()}
 	}
-	var luaDupErr *bt.DuplicateLuaLeafError
-	if errors.As(err, &luaDupErr) {
+	if luaDupErr, ok := errors.AsType[*bt.DuplicateLuaLeafError](err); ok {
 		return diagnostic{Code: "duplicate_lua_leaf", Source: luaDupErr.Second, Message: luaDupErr.Error()}
 	}
-	var luaVerErr *bt.LuaLeafAPIVersionError
-	if errors.As(err, &luaVerErr) {
+	if luaVerErr, ok := errors.AsType[*bt.LuaLeafAPIVersionError](err); ok {
 		return diagnostic{Code: "lua_leaf_api_version", Source: luaVerErr.Source, Message: luaVerErr.Error()}
 	}
-	var luaDescErr *bt.LuaLeafDescriptorError
-	if errors.As(err, &luaDescErr) {
+	if luaDescErr, ok := errors.AsType[*bt.LuaLeafDescriptorError](err); ok {
 		return diagnostic{Code: "lua_leaf_descriptor", Source: luaDescErr.Source, Path: luaDescErr.Field, Message: luaDescErr.Error()}
 	}
-	var luaCompileErr *bt.LuaLeafCompileError
-	if errors.As(err, &luaCompileErr) {
+	if luaCompileErr, ok := errors.AsType[*bt.LuaLeafCompileError](err); ok {
 		return diagnostic{Code: "lua_leaf_compile", Source: luaCompileErr.Source, Message: luaCompileErr.Error()}
 	}
 	return diagnostic{Code: "error", Message: err.Error()}

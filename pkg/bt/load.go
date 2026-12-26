@@ -892,7 +892,7 @@ func (compiled *compiledNode[B, E, P]) buildNode(
 	case ShapeLeaf:
 	}
 
-	node, ok := instance.Interface().(Node[B, E])
+	node, ok := reflect.TypeAssert[Node[B, E]](instance)
 	if !ok {
 		return nil, false, fmt.Errorf("bt: registered type %s does not implement Node", compiled.registration.name)
 	}

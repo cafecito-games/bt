@@ -41,6 +41,14 @@ func TestAnalyzeRejectsLuaNameCollision(t *testing.T) {
 	assert.Contains(t, err.Error(), "both map to Lua name")
 }
 
+func TestAnalyzeRejectsGenericMethod(t *testing.T) {
+	t.Parallel()
+
+	_, err := Analyze("testdata/genericmethod", "", true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Queries.Closest declares type parameters")
+}
+
 func TestAnalyzeSkipsUnexportedMethods(t *testing.T) {
 	t.Parallel()
 

@@ -134,11 +134,11 @@ func appendOutline[B, E any](
 	case ShapeComposite:
 		children := fields.Field(registration.childrenIndex)
 		for index := range children.Len() {
-			child, _ := children.Index(index).Interface().(Node[B, E])
+			child, _ := reflect.TypeAssert[Node[B, E]](children.Index(index))
 			appendOutline(entries, child, depth+1, lookup)
 		}
 	case ShapeDecorator:
-		child, _ := fields.Field(registration.childIndex).Interface().(Node[B, E])
+		child, _ := reflect.TypeAssert[Node[B, E]](fields.Field(registration.childIndex))
 		appendOutline(entries, child, depth+1, lookup)
 	case ShapeLeaf:
 	}

@@ -60,8 +60,7 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err == nil {
 		return exitCodeOK
 	}
-	var coded *cliError
-	if errors.As(err, &coded) {
+	if coded, ok := errors.AsType[*cliError](err); ok {
 		if !coded.reported && coded.message != "" {
 			if app.jsonOutput {
 				_ = app.writeJSON(map[string]any{

@@ -632,6 +632,14 @@ func (a *analyzer) refuseDirectField(
 
 func (a *analyzer) analyzeMethod(typeName string, kind Kind, method *types.Func) (*Member, error) {
 	signature, _ := method.Type().(*types.Signature)
+	// Lua has no way to name a type argument, so no single binding could call it.
+	if signature.TypeParams().Len() > 0 {
+		return nil, fmt.Errorf(
+			"bt codegen: %s.%s declares type parameters; a Lua leaf cannot supply type arguments, "+
+				"so give the method concrete types or leave it unexported",
+			typeName, method.Name(),
+		)
+	}
 	docKey := typeName + "." + method.Name()
 	parameterNames := make([]string, 0, signature.Params().Len())
 	for parameter := range signature.Params().Variables() {

@@ -7,7 +7,7 @@ workflow works with a hand-written bridge.
 
 ## Try it from a fresh checkout
 
-From the repository root, use Go 1.26+ to build `bt` and the matching
+From the repository root, use Go 1.27+ to build `bt` and the matching
 LuaScript CLI into a temporary directory. The headless queries and optional
 LuaLS setup below use the separate `luascript` executable. `bt` embeds
 both the analyzer and the language server. LuaScript v0.9.1 adds the
