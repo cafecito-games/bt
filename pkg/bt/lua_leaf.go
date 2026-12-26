@@ -5,10 +5,8 @@ package bt
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"path"
 	"regexp"
@@ -561,27 +559,17 @@ func DecodeLuaLeafDescriptorFile(fsys fs.FS, dir string, manifestName string) (L
 // the source file. The descriptor's SourceName is the declared sibling
 // filename. BuildLuaDocumentContext validates its declarations against the API.
 func DecodeLuaLeafManifest(data []byte, manifestName string) (LuaLeafDescriptor, error) {
-	if err := validateDocumentShape(data, manifestName, false); err != nil {
-		return LuaLeafDescriptor{}, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
 	var spec LuaLeafFileSpec
-	if err := decoder.Decode(&spec); err != nil {
-		return LuaLeafDescriptor{}, &LuaLeafDescriptorError{
+	err := decodeStrict(data, manifestName, false, &spec, func(err error) error {
+		return &LuaLeafDescriptorError{
 			Type:   spec.Type,
 			Source: manifestName,
 			Field:  "descriptor",
 			Reason: err.Error(),
 		}
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return LuaLeafDescriptor{}, &LuaLeafDescriptorError{
-			Type:   spec.Type,
-			Source: manifestName,
-			Field:  "descriptor",
-			Reason: "trailing data after JSON document",
-		}
+	})
+	if err != nil {
+		return LuaLeafDescriptor{}, err
 	}
 	if spec.SourceFile == "" || strings.ContainsAny(spec.SourceFile, `/\`) || spec.SourceFile == "." || spec.SourceFile == ".." || path.Base(spec.SourceFile) != spec.SourceFile {
 		return LuaLeafDescriptor{}, &LuaLeafDescriptorError{

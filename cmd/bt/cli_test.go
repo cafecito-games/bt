@@ -487,6 +487,28 @@ func TestCLIDescribeLuaContractUsage(t *testing.T) {
 	}
 }
 
+func TestCLICheckLocatesTreeErrors(t *testing.T) {
+	t.Parallel()
+
+	const tree = "{\"schema_version\":1,\"name\":\"t\",\n  \"root\":{\"type\":\"Mystery\"}}"
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{"check", "--json", "-"}, strings.NewReader(tree), &stdout, &stderr)
+	require.Equal(t, exitCodeFailure, code)
+	var report checkReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &report))
+	require.Len(t, report.Diagnostics, 1)
+	assert.Equal(t, "unknown_node_type", report.Diagnostics[0].Code)
+	assert.Equal(t, &analysis.Range{
+		Start: analysis.Position{Line: 1, Character: 17},
+		End:   analysis.Position{Line: 1, Character: 26},
+	}, report.Diagnostics[0].Range)
+
+	stdout.Reset()
+	code = runCLI([]string{"check", "-"}, strings.NewReader(tree), &stdout, &stderr)
+	require.Equal(t, exitCodeFailure, code)
+	assert.True(t, strings.HasPrefix(stderr.String(), "<stdin>:2:18: bt: "), stderr.String())
+}
+
 func TestCLIDescribeLuaContractFailures(t *testing.T) {
 	t.Parallel()
 

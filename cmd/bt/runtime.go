@@ -27,13 +27,16 @@ type diagnostic struct {
 	Path    string `json:"path,omitempty"`
 	Message string `json:"message"`
 
+	// Range locates the problem in Source when a single place is at fault. It
+	// is zero-based and counts UTF-16 code units.
+	Range *analysis.Range `json:"range,omitempty"`
+
 	// Only the opt-in Lua analysis pass fills these fields. Source continues
 	// to name the input file, and Analyzer names the upstream provider.
 	Analyzer string                      `json:"analyzer,omitempty"`
 	LeafType string                      `json:"leaf_type,omitempty"`
 	Tree     string                      `json:"tree,omitempty"`
 	Severity analysis.DiagnosticSeverity `json:"severity,omitempty"`
-	Range    *analysis.Range             `json:"range,omitempty"`
 	Data     any                         `json:"data,omitempty"`
 }
 
@@ -262,6 +265,14 @@ func classifyDiagnostic(err error) diagnostic {
 	if err == nil {
 		return diagnostic{}
 	}
+	classified := classifyErrorKind(err)
+	if located, ok := errors.AsType[*bt.LocatedError](err); ok {
+		classified.Range = &located.Range
+	}
+	return classified
+}
+
+func classifyErrorKind(err error) diagnostic {
 	if decodeErr, ok := errors.AsType[*bt.DocumentDecodeError](err); ok {
 		return diagnostic{Code: "document_decode", Source: decodeErr.Source, Message: decodeErr.Error()}
 	}

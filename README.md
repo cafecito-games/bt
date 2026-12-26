@@ -381,7 +381,8 @@ $ bt check --lua-dir examples/sentry/lua examples/sentry/sentry.json
 ok: 1 tree(s), 2 lua leaf(s) validated
 ```
 
-Failures carry a machine-readable code, source, and path:
+Failures carry a machine-readable code, source, and path, plus a zero-based
+UTF-16 range when a single place in the file is at fault:
 
 ```json
 {
@@ -391,7 +392,11 @@ Failures carry a machine-readable code, source, and path:
       "code": "lua_leaf_descriptor",
       "source": "patrol.json",
       "path": "descriptor",
-      "message": "bt: lua leaf \"lua:patrol\" (patrol.json): descriptor: json: unknown field \"source\""
+      "message": "bt: lua leaf \"lua:patrol\" (patrol.json): descriptor: unknown field \"source\"",
+      "range": {
+        "start": { "line": 0, "character": 42 },
+        "end": { "line": 0, "character": 50 }
+      }
     }
   ]
 }

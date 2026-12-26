@@ -181,6 +181,9 @@ func (app *cliApp) reportCheckFailure(err error) error {
 			Diagnostics: []diagnostic{diag},
 		})
 	} else {
+		if diag.Range != nil {
+			_, _ = fmt.Fprintf(app.stderr, "%s: ", diag.location())
+		}
 		_, _ = fmt.Fprintln(app.stderr, diag.Message)
 	}
 	return &cliError{exitCode: exitCodeFailure, message: diag.Message, reported: true}
@@ -218,15 +221,20 @@ func (report *checkReport) analyzeLeaf(set *bt.TreeSet[bt.Empty, *cliEnv, bt.Emp
 	}
 }
 
-func (app *cliApp) writeLuaFinding(finding diagnostic) {
-	location := finding.Source
-	if finding.Range != nil {
-		start := finding.Range.Start
-		location = fmt.Sprintf("%s:%d:%d", location, start.Line+1, start.Character+1)
+// location renders the source as file:line:column, counting from one, or as the
+// bare file name when the finding has no range.
+func (finding diagnostic) location() string {
+	if finding.Range == nil {
+		return finding.Source
 	}
+	start := finding.Range.Start
+	return fmt.Sprintf("%s:%d:%d", finding.Source, start.Line+1, start.Character+1)
+}
+
+func (app *cliApp) writeLuaFinding(finding diagnostic) {
 	selection := "standalone"
 	if finding.Tree != "" {
 		selection = "tree " + finding.Tree
 	}
-	_, _ = fmt.Fprintf(app.stderr, "%s: %s [%s] %s (%s, %s)\n", location, finding.Severity, finding.Code, finding.Message, finding.LeafType, selection)
+	_, _ = fmt.Fprintf(app.stderr, "%s: %s [%s] %s (%s, %s)\n", finding.location(), finding.Severity, finding.Code, finding.Message, finding.LeafType, selection)
 }

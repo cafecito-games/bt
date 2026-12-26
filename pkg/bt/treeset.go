@@ -248,11 +248,11 @@ func (base *TreeSet[B, E, P]) Overlay(
 		}
 		root, recompileErr := registry.compileNode(baseTree.document.Root, baseTree.source, "root", mergedLeaves, nil, 1)
 		if recompileErr != nil {
-			return nil, recompileErr
+			return nil, locateTreeError(baseTree.raw, baseTree.source, recompileErr)
 		}
 		labels, labelErr := collectLabels(root, baseTree.source)
 		if labelErr != nil {
-			return nil, labelErr
+			return nil, locateTreeError(baseTree.raw, baseTree.source, labelErr)
 		}
 		mergedTrees[name] = &compiledTree[B, E, P]{
 			document:           baseTree.document,

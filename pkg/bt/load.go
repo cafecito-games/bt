@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"reflect"
 	"slices"
@@ -118,7 +117,8 @@ func (registry *Registry[B, E, P]) compileTreeDocument(
 	luaLeaves map[string]*compiledLuaLeaf[B, E],
 	externalSharedKeys []MemoryKeyDeclaration,
 	limits TreeCompileLimits,
-) (*compiledTree[B, E, P], error) {
+) (compiled *compiledTree[B, E, P], err error) {
+	defer func() { err = locateTreeError(data, source, err) }()
 	document, err := DecodeLuaTreeDeclarations(data, source)
 	if err != nil {
 		return nil, err
@@ -178,15 +178,15 @@ func (registry *Registry[B, E, P]) compileTreeDocument(
 // BuildLuaDocumentContext checks the selected leaf and shared memory schema.
 // Use Registry.ParseTreeDocument for full compilation and binding checks.
 func DecodeLuaTreeDeclarations(data []byte, source string) (*TreeDocument, error) {
-	document, err := decodeTreeDocument(data, source)
+	document := &TreeDocument{}
+	err := decodeStrict(data, source, true, document, func(err error) error {
+		return &DocumentDecodeError{Source: source, Err: err}
+	})
 	if err != nil {
 		return nil, err
 	}
-	if err := validateDocumentShape(data, source, true); err != nil {
-		return nil, err
-	}
 	if err := document.validateHeader(source); err != nil {
-		return nil, err
+		return nil, locateTreeError(data, source, err)
 	}
 	return document, nil
 }
@@ -202,266 +202,6 @@ func (document *TreeDocument) validateHeader(source string) error {
 		return &MissingDocumentFieldError{Source: source, Field: "root"}
 	}
 	return nil
-}
-
-func decodeTreeDocument(data []byte, source string) (*TreeDocument, error) {
-	if !utf8.Valid(data) {
-		return nil, &DocumentDecodeError{Source: source, Err: errors.New("document must be valid UTF-8")}
-	}
-	if err := validateJSONUnicodeEscapes(data, source); err != nil {
-		return nil, err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	decoder.UseNumber()
-	document := &TreeDocument{}
-	if err := decoder.Decode(document); err != nil {
-		return nil, &DocumentDecodeError{Source: source, Err: err}
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("unexpected content after the document")
-		}
-		return nil, &DocumentDecodeError{Source: source, Err: fmt.Errorf("trailing data after the document: %w", err)}
-	}
-	return document, nil
-}
-
-type shapeObjectKind uint8
-
-const (
-	shapeObjectStruct shapeObjectKind = iota
-	shapeObjectParamsMap
-	shapeObjectBindMap
-	shapeObjectOpaque
-)
-
-func validateDocumentShape(data []byte, source string, isTreeDocument bool) error {
-	if !utf8.Valid(data) {
-		return &DocumentDecodeError{Source: source, Err: errors.New("document must be valid UTF-8")}
-	}
-	if err := validateJSONUnicodeEscapes(data, source); err != nil {
-		return err
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	return scanValue(decoder, "", source, false, shapeObjectStruct, isTreeDocument)
-}
-
-// validateJSONUnicodeEscapes rejects unpaired UTF-16 surrogate escapes inside
-// JSON string literals so encoding/json cannot silently coerce invalid Unicode
-// into U+FFFD replacement characters.
-func validateJSONUnicodeEscapes(data []byte, source string) error {
-	inString := false
-	for index := 0; index < len(data); index++ {
-		currentByte := data[index]
-		if !inString {
-			if currentByte == '"' {
-				inString = true
-			}
-			continue
-		}
-		if currentByte == '"' {
-			inString = false
-			continue
-		}
-		if currentByte != '\\' {
-			continue
-		}
-		index++
-		if index >= len(data) {
-			return nil
-		}
-		if data[index] != 'u' {
-			continue
-		}
-		codeUnit, ok := parseJSONHexUnit(data, index+1)
-		if !ok {
-			return nil
-		}
-		index += 4
-		if codeUnit >= 0xD800 && codeUnit <= 0xDBFF {
-			if index+6 >= len(data) || data[index+1] != '\\' || data[index+2] != 'u' {
-				return &DocumentDecodeError{
-					Source: source,
-					Err:    fmt.Errorf("unpaired UTF-16 high surrogate \\u%04x", codeUnit),
-				}
-			}
-			lowUnit, lowOK := parseJSONHexUnit(data, index+3)
-			if !lowOK || lowUnit < 0xDC00 || lowUnit > 0xDFFF {
-				return &DocumentDecodeError{
-					Source: source,
-					Err:    fmt.Errorf("unpaired UTF-16 high surrogate \\u%04x", codeUnit),
-				}
-			}
-			index += 6
-			continue
-		}
-		if codeUnit >= 0xDC00 && codeUnit <= 0xDFFF {
-			return &DocumentDecodeError{
-				Source: source,
-				Err:    fmt.Errorf("unpaired UTF-16 low surrogate \\u%04x", codeUnit),
-			}
-		}
-	}
-	return nil
-}
-
-func parseJSONHexUnit(data []byte, start int) (uint16, bool) {
-	if start+4 > len(data) {
-		return 0, false
-	}
-	parsed, err := strconv.ParseUint(string(data[start:start+4]), 16, 16)
-	if err != nil {
-		return 0, false
-	}
-	return uint16(parsed), true
-}
-
-func isCanonicalStructKey(key string) bool {
-	if key == "" {
-		return false
-	}
-	for index := range len(key) {
-		currentByte := key[index]
-		if (currentByte < 'a' || currentByte > 'z') && currentByte != '_' {
-			return false
-		}
-	}
-	return true
-}
-
-func scanValue(
-	decoder *json.Decoder,
-	valuePath string,
-	source string,
-	allowEmptyString bool,
-	objectKind shapeObjectKind,
-	isTreeDocument bool,
-) error {
-	token, err := decoder.Token()
-	if err != nil {
-		return &DocumentDecodeError{Source: source, Err: err}
-	}
-	switch typed := token.(type) {
-	case json.Delim:
-		switch typed {
-		case '{':
-			return scanObject(decoder, valuePath, source, objectKind, isTreeDocument)
-		case '[':
-			elementKind := shapeObjectOpaque
-			if objectKind == shapeObjectStruct {
-				elementKind = shapeObjectStruct
-			}
-			return scanArray(decoder, valuePath, source, elementKind, isTreeDocument)
-		default:
-			return &DocumentDecodeError{Source: source, Err: fmt.Errorf("unexpected %q at %s", typed, shapePath(valuePath))}
-		}
-	case nil:
-		return &NullValueError{Source: source, Path: shapePath(valuePath)}
-	case string:
-		if typed == "" && !allowEmptyString {
-			return &EmptyStringError{Source: source, Path: shapePath(valuePath)}
-		}
-	}
-	return nil
-}
-
-func scanObject(
-	decoder *json.Decoder,
-	valuePath string,
-	source string,
-	objectKind shapeObjectKind,
-	isTreeDocument bool,
-) error {
-	seen := map[string]struct{}{}
-	allowEmptyChildren := objectKind == shapeObjectParamsMap
-	for {
-		token, err := decoder.Token()
-		if err != nil {
-			return &DocumentDecodeError{Source: source, Err: err}
-		}
-		if delim, isDelim := token.(json.Delim); isDelim && delim == '}' {
-			return nil
-		}
-		key, isKey := token.(string)
-		if !isKey {
-			return &DocumentDecodeError{Source: source, Err: fmt.Errorf("non-string object key at %s", shapePath(valuePath))}
-		}
-		childPath := key
-		if valuePath != "" {
-			childPath = valuePath + "." + key
-		}
-		if objectKind == shapeObjectStruct {
-			foldedKey := strings.ToLower(key)
-			if _, duplicate := seen[foldedKey]; duplicate {
-				return &DuplicateKeyError{Source: source, Path: childPath, Key: key}
-			}
-			if !isCanonicalStructKey(key) {
-				return &DocumentDecodeError{
-					Source: source,
-					Err:    fmt.Errorf("non-canonical field name %q at %s; struct keys must be lowercase ASCII", key, childPath),
-				}
-			}
-			seen[foldedKey] = struct{}{}
-		} else {
-			if _, duplicate := seen[key]; duplicate {
-				return &DuplicateKeyError{Source: source, Path: childPath, Key: key}
-			}
-			seen[key] = struct{}{}
-		}
-		childObjectKind := shapeObjectOpaque
-		allowEmptyForKey := allowEmptyChildren
-		if objectKind == shapeObjectStruct {
-			childObjectKind = shapeObjectStruct
-			// Custom memory codecs may publish an empty description.
-			if key == "default" || key == "description" {
-				allowEmptyForKey = true
-			}
-			if isTreeDocument {
-				switch key {
-				case "params":
-					childObjectKind = shapeObjectParamsMap
-				case "bind":
-					childObjectKind = shapeObjectBindMap
-				}
-			}
-		}
-		if err := scanValue(decoder, childPath, source, allowEmptyForKey, childObjectKind, isTreeDocument); err != nil {
-			return err
-		}
-	}
-}
-
-func scanArray(
-	decoder *json.Decoder,
-	valuePath string,
-	source string,
-	elementObjectKind shapeObjectKind,
-	isTreeDocument bool,
-) error {
-	for index := 0; ; index++ {
-		if !decoder.More() {
-			token, err := decoder.Token()
-			if err != nil {
-				return &DocumentDecodeError{Source: source, Err: err}
-			}
-			if delim, isDelim := token.(json.Delim); !isDelim || delim != ']' {
-				return &DocumentDecodeError{Source: source, Err: fmt.Errorf("unterminated array at %s", shapePath(valuePath))}
-			}
-			return nil
-		}
-		if err := scanValue(decoder, fmt.Sprintf("%s[%d]", valuePath, index), source, false, elementObjectKind, isTreeDocument); err != nil {
-			return err
-		}
-	}
-}
-
-func shapePath(valuePath string) string {
-	if valuePath == "" {
-		return "document"
-	}
-	return valuePath
 }
 
 func (registry *Registry[B, E, P]) compileNode(
